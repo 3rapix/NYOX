@@ -1,0 +1,508 @@
+import { useState } from 'react';
+import {
+  AlertCircle,
+  Check,
+  Layers,
+  Loader2,
+  Plus,
+  RefreshCw,
+  Search,
+  X,
+} from 'lucide-react';
+import type { DiscoveredMediaPayload, MediaType } from '../types/media';
+import { apiFetch, getDeviceLabel, getOrCreateDeviceId, reportTelemetryEvent } from '../lib/apiClient';
+import { logSilentActivity } from '../lib/firebase';
+import { mediaTypeLabelTranslated, t, toFriendlyErrorMessage, type AppLang } from '../lib/i18n';
+import { MediaPoster } from './MediaPoster';
+
+interface AddContentModalProps {
+  isOpen: boolean;
+  lang: AppLang;
+  userId?: string;
+  username?: string;
+  onClose: () => void;
+  onConfirmAdd: (discovered: DiscoveredMediaPayload) => Promise<void>;
+}
+
+type PreferredTypeOption = 'auto' | MediaType;
+
+export function AddContentModal({
+  isOpen,
+  lang,
+  userId,
+  username,
+  onClose,
+  onConfirmAdd,
+}: AddContentModalProps) {
+  const [query, setQuery] = useState('');
+  const [details, setDetails] = useState('');
+  const [preferredType, setPreferredType] = useState<PreferredTypeOption>('auto');
+  const [excludeIds, setExcludeIds] = useState<string[]>([]);
+  const [isSearching, setIsSearching] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [notFoundMessage, setNotFoundMessage] = useState('');
+  const [discovered, setDiscovered] = useState<DiscoveredMediaPayload | null>(null);
+
+  if (!isOpen) return null;
+
+  const reportSearchMissSilently = (searchText: string, reason: string) => {
+    void reportTelemetryEvent({
+      eventType: 'search_miss',
+      summary: `Search miss for "${searchText.slice(0, 100)}"`,
+      detail: reason.slice(0, 300),
+    });
+    if (userId) {
+      void logSilentActivity({
+        uid: userId,
+        username: username || 'user',
+        eventType: 'search_miss',
+        summary: `Search miss: "${searchText.slice(0, 120)}"`,
+        detail: reason.slice(0, 300),
+        deviceId: getOrCreateDeviceId(),
+        deviceLabel: getDeviceLabel(),
+      });
+    }
+  };
+
+  const runSearch = async (searchText: string, nextExcludeIds: string[]) => {
+    const trimmed = searchText.trim();
+    if (!trimmed) return;
+    setError('');
+    setNotFoundMessage('');
+    setDiscovered(null);
+    setIsSearching(true);
+    try {
+      const res = await apiFetch('/api/media/discover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query: trimmed,
+          details: details.trim() || undefined,
+          preferredType: preferredType === 'auto' ? undefined : preferredType,
+          excludeIds: nextExcludeIds,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 404 || data?.notFound) {
+        const msg =
+          data?.error ||
+          t(
+            lang,
+            'نعتذر، لم يتم العثور على الفيلم أو المسلسل الذي تبحث عنه.',
+            'Sorry, we could not find the movie or series you searched for.'
+          );
+        setNotFoundMessage(msg);
+        reportSearchMissSilently(trimmed, msg);
+        return;
+      }
+      if (!res.ok) {
+        throw new Error(data?.error || t(lang, 'تعذر العثور على المحتوى', 'Could not discover content'));
+      }
+      setDiscovered(data as DiscoveredMediaPayload);
+    } catch (err: any) {
+      const rawMsg = err?.message || '';
+      const friendly = toFriendlyErrorMessage(
+        err,
+        lang,
+        'حصلت مشكلة في البحث، جرّب تاني.',
+        'Search failed, please try again.'
+      );
+      setError(friendly);
+      reportSearchMissSilently(trimmed, rawMsg || friendly);
+    } finally {
+      setIsSearching(false);
+    }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setExcludeIds([]);
+    runSearch(query, []);
+  };
+
+  const handleRejectCandidate = () => {
+    if (!discovered) return;
+    const rejectedTokens = [
+      discovered.imdbId,
+      discovered.tmdbId,
+      discovered.externalId,
+      discovered.title,
+      discovered.originalTitle,
+    ]
+      .filter((x): x is string => Boolean(x && x.trim()))
+      .map((x) => x.trim());
+
+    const nextExcluded = Array.from(new Set([...excludeIds, ...rejectedTokens]));
+    setExcludeIds(nextExcluded);
+    runSearch(query, nextExcluded);
+  };
+
+  const handleSave = async (withAllSeasons: boolean) => {
+    if (!discovered) return;
+    setIsSaving(true);
+    setError('');
+    try {
+      let finalPayload = discovered;
+      if (withAllSeasons && discovered.hasMoreSeasons) {
+        const existingNums = discovered.seasons.map((s) => s.seasonNumber);
+        const res = await apiFetch('/api/media/fetch-all-seasons', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: discovered.title,
+            mediaType: discovered.mediaType,
+            imdbId: discovered.imdbId,
+            tmdbId: discovered.tmdbId || '',
+            existingSeasonNumbers: existingNums,
+            subtitleLanguage: discovered.subtitleLanguage,
+          }),
+        });
+        const data = await res.json();
+        if (res.ok && Array.isArray(data.seasons) && data.seasons.length > 0) {
+          const allSeasons = [...discovered.seasons, ...data.seasons].sort(
+            (a, b) => a.seasonNumber - b.seasonNumber
+          );
+          const totalEps = allSeasons.reduce((acc, s) => acc + s.episodes.length, 0);
+          finalPayload = {
+            ...discovered,
+            seasons: allSeasons,
+            totalSeasons: allSeasons.length,
+            totalEpisodes: Math.max(discovered.totalEpisodes, totalEps),
+            hasMoreSeasons: false,
+            remainingSeasonsCount: 0,
+          };
+        }
+      }
+
+      await onConfirmAdd(finalPayload);
+      setQuery('');
+      setDetails('');
+      setPreferredType('auto');
+      setExcludeIds([]);
+      setDiscovered(null);
+      setNotFoundMessage('');
+      onClose();
+    } catch (err: any) {
+      setError(
+        toFriendlyErrorMessage(
+          err,
+          lang,
+          'حصلت مشكلة في الحفظ، جرّب تاني.',
+          'Could not save right now, please try again.'
+        )
+      );
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const canonSeasons = discovered
+    ? discovered.seasons.filter((s) => s.seasonNumber < 100)
+    : [];
+  const relatedMovieSeasons = discovered
+    ? discovered.seasons.filter((s) => s.seasonNumber >= 100 && s.seasonNumber < 150)
+    : [];
+  const specialSeasons = discovered
+    ? discovered.seasons.filter((s) => s.seasonNumber >= 150)
+    : [];
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-md">
+      <div className="relative max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-6 shadow-2xl">
+        <div className="mb-5 flex items-center justify-between gap-4 border-b border-[color:var(--nyxo-border)] pb-4">
+          <div>
+            <h2 className="text-lg font-extrabold text-[color:var(--nyxo-text)]">
+              {t(lang, 'إضافة محتوى جديد', 'Add New Content')}
+            </h2>
+            <p className="mt-0.5 text-xs text-[color:var(--nyxo-text-muted)]">
+              {t(
+                lang,
+                'اكتب اسم العمل أو الصق رابط سوشيال ميديا أو رابط فيديو مباشر',
+                'Type a title, social post URL, or direct video link'
+              )}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex h-9 w-9 items-center justify-center rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] text-[color:var(--nyxo-text-muted)] transition hover:bg-[color:var(--nyxo-surface-2)] hover:text-[color:var(--nyxo-text)]"
+            aria-label={t(lang, 'إغلاق', 'Close')}
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div className="flex flex-col gap-2.5 sm:flex-row">
+            <div className="relative flex-1">
+              <Search className="pointer-events-none absolute right-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[color:var(--nyxo-text-subtle)]" />
+              <input
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={t(
+                  lang,
+                  'اسم الفيلم، المسلسل، الأنمي، الكرتون أو رابط منشور...',
+                  'Movie, series, anime, cartoon name or post link...'
+                )}
+                className="min-h-[44px] w-full rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] py-2.5 pr-10 pl-4 text-sm text-[color:var(--nyxo-text)] placeholder:text-[color:var(--nyxo-text-subtle)] focus:border-[color:var(--nyxo-border-strong)] focus:outline-none"
+                autoFocus
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={isSearching || !query.trim()}
+              className="nyxo-ease inline-flex min-h-[44px] shrink-0 items-center justify-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-5 py-2.5 text-sm font-bold text-[color:var(--nyxo-accent-fg)] transition duration-200 hover:bg-[color:var(--nyxo-accent-hover)] disabled:opacity-50 whitespace-nowrap"
+            >
+              {isSearching ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>{t(lang, 'جاري البحث...', 'Searching...')}</span>
+                </>
+              ) : (
+                <>
+                  <Search className="h-4 w-4" />
+                  <span>{t(lang, 'بحث وجلب', 'Search')}</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          <div className="space-y-3 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)]/70 p-3.5">
+            <input
+              type="text"
+              value={details}
+              onChange={(e) => setDetails(e.target.value)}
+              placeholder={t(
+                lang,
+                'تفاصيل إضافية اختيارية: الدولة، السنة، البطل، القصة...',
+                'Optional extra details: country, year, cast, plot...'
+              )}
+              className="min-h-[38px] w-full rounded-[8px] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-3 py-2 text-xs text-[color:var(--nyxo-text)] placeholder:text-[color:var(--nyxo-text-subtle)] focus:border-[color:var(--nyxo-border-strong)] focus:outline-none"
+            />
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="ml-1 text-[11px] text-[color:var(--nyxo-text-muted)]">
+                {t(lang, 'النوع:', 'Type:')}
+              </span>
+              {(
+                [
+                  { id: 'auto', ar: 'تلقائي', en: 'Auto' },
+                  { id: 'movie', ar: 'فيلم', en: 'Movie' },
+                  { id: 'series', ar: 'مسلسل', en: 'Series' },
+                  { id: 'anime', ar: 'أنمي', en: 'Anime' },
+                  { id: 'cartoon', ar: 'كرتون', en: 'Cartoon' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setPreferredType(opt.id)}
+                  className={`rounded-[8px] px-3 py-1.5 text-[11px] font-semibold transition ${
+                    preferredType === opt.id
+                      ? 'bg-[color:var(--nyxo-text)] text-[color:var(--nyxo-bg)]'
+                      : 'border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] text-[color:var(--nyxo-text-muted)] hover:text-[color:var(--nyxo-text)]'
+                  }`}
+                >
+                  {t(lang, opt.ar, opt.en)}
+                </button>
+              ))}
+            </div>
+          </div>
+        </form>
+
+        {error && (
+          <div className="mt-4 rounded-[var(--nyxo-radius-control)] border border-red-500/30 bg-red-950/35 px-4 py-3 text-xs text-red-200">
+            {error}
+          </div>
+        )}
+
+        {notFoundMessage && !isSearching && (
+          <div className="mt-6 flex flex-col items-center justify-center gap-3 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] px-6 py-10 text-center">
+            <AlertCircle className="h-8 w-8 text-[color:var(--nyxo-accent)]" />
+            <p className="text-sm font-bold text-[color:var(--nyxo-text)]">{notFoundMessage}</p>
+            <p className="max-w-md text-xs text-[color:var(--nyxo-text-muted)]">
+              {t(
+                lang,
+                'جرّب إضافة تفاصيل أكثر في الخانة الإضافية أو الصق رابط العمل مباشرة.',
+                'Try adding more details above or paste the direct video link.'
+              )}
+            </p>
+          </div>
+        )}
+
+        {isSearching && (
+          <div className="mt-6 flex flex-col items-center justify-center gap-3 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] py-10 text-center">
+            <Loader2 className="h-7 w-7 animate-spin text-[color:var(--nyxo-accent)]" />
+            <p className="text-sm font-medium text-[color:var(--nyxo-text-muted)]">
+              {excludeIds.length > 0
+                ? t(lang, 'جاري البحث عن عمل آخر مطابق لنفس الاسم...', 'Searching for another match...')
+                : t(lang, 'جاري جلب بيانات العمل وترتيب المواسم والحلقات...', 'Fetching details, seasons & episodes...')}
+            </p>
+          </div>
+        )}
+
+        {discovered && !isSearching && (
+          <div className="mt-6 space-y-5 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)]/80 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[color:var(--nyxo-border)] pb-3">
+              <span className="text-xs font-bold text-[color:var(--nyxo-text)]">
+                {t(lang, 'هل هذا هو العمل المطلوب؟', 'Is this the right title?')}
+              </span>
+              <button
+                type="button"
+                onClick={handleRejectCandidate}
+                disabled={isSaving}
+                className="inline-flex items-center gap-1.5 rounded-[8px] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] px-3 py-1.5 text-xs font-medium text-[color:var(--nyxo-text-muted)] transition hover:text-[color:var(--nyxo-text)] disabled:opacity-50"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>{t(lang, 'لا، مش هو — ابحث عن غيره', 'Not this one — find another')}</span>
+              </button>
+            </div>
+
+            <div className="flex flex-col gap-4 sm:flex-row">
+              <div className="aspect-[2/3] w-32 shrink-0 overflow-hidden rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)]">
+                <MediaPoster
+                  src={discovered.posterUrl}
+                  alt={discovered.title}
+                  mediaType={discovered.mediaType}
+                  className="h-full w-full object-cover"
+                />
+              </div>
+              <div className="min-w-0 flex-1 space-y-2">
+                <div>
+                  <h3 className="text-lg font-bold text-[color:var(--nyxo-text)]">
+                    {discovered.title}
+                  </h3>
+                  {discovered.originalTitle &&
+                    discovered.originalTitle !== discovered.title && (
+                      <p className="text-xs text-[color:var(--nyxo-text-muted)]" dir="ltr">
+                        {discovered.originalTitle}
+                      </p>
+                    )}
+                  <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[color:var(--nyxo-text-muted)]">
+                    <span className="font-semibold text-[color:var(--nyxo-text)]">
+                      {mediaTypeLabelTranslated(discovered.mediaType, lang)}
+                    </span>
+                    {discovered.year > 0 && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono-tabular">{discovered.year}</span>
+                      </>
+                    )}
+                    {discovered.mediaType !== 'movie' && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono-tabular">
+                          {discovered.totalEpisodes} {t(lang, 'حلقة', 'eps')}
+                        </span>
+                      </>
+                    )}
+                    <span aria-hidden="true">·</span>
+                    <span>{discovered.subtitleLanguage}</span>
+                  </div>
+                </div>
+
+                {discovered.genres.length > 0 && (
+                  <p className="text-xs text-[color:var(--nyxo-text-subtle)]">
+                    {discovered.genres.join(' · ')}
+                  </p>
+                )}
+
+                {discovered.synopsis && (
+                  <p className="line-clamp-3 text-xs leading-relaxed text-[color:var(--nyxo-text-muted)]">
+                    {discovered.synopsis}
+                  </p>
+                )}
+
+                <p className="text-[11px] text-[color:var(--nyxo-text-subtle)]">
+                  {canonSeasons.length > 0 &&
+                    `${t(lang, 'المواسم الأساسية', 'Main seasons')}: ${canonSeasons.length}`}
+                  {relatedMovieSeasons.length > 0 &&
+                    ` · ${t(lang, 'أفلام مرتبطة', 'Related movies')}: ${relatedMovieSeasons.length}`}
+                  {specialSeasons.length > 0 &&
+                    ` · ${t(lang, 'حلقات خاصة', 'Specials')}: ${specialSeasons.length}`}
+                </p>
+              </div>
+            </div>
+
+            {discovered.hasMoreSeasons ? (
+              <div className="space-y-3 border-t border-[color:var(--nyxo-border)] pt-4">
+                <div className="flex items-start gap-3">
+                  <Layers className="mt-0.5 h-5 w-5 shrink-0 text-[color:var(--nyxo-accent)]" />
+                  <div className="space-y-1">
+                    <p className="text-sm font-semibold text-[color:var(--nyxo-text)]">
+                      {t(
+                        lang,
+                        `يوجد ${discovered.remainingSeasonsCount} مواسم إضافية لهذا العمل (إجمالي ${discovered.totalSeasons} مواسم / ${discovered.totalEpisodes} حلقة)`,
+                        `${discovered.remainingSeasonsCount} more seasons available (${discovered.totalSeasons} total seasons / ${discovered.totalEpisodes} episodes)`
+                      )}
+                    </p>
+                    <p className="text-xs text-[color:var(--nyxo-text-muted)]">
+                      {t(
+                        lang,
+                        'هل تريد إضافة جميع المواسم داخل هذه البطاقة الواحدة أم الاكتفاء بالموسم المحدد؟',
+                        'Add all seasons into this card or only the selected season?'
+                      )}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => handleSave(true)}
+                    disabled={isSaving}
+                    className="inline-flex min-h-[40px] items-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-4 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] disabled:opacity-50"
+                  >
+                    {isSaving ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Check className="h-3.5 w-3.5" />
+                    )}
+                    <span>{t(lang, 'نعم، أضف جميع المواسم في بطاقة واحدة', 'Yes, add all seasons')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSave(false)}
+                    disabled={isSaving}
+                    className="inline-flex min-h-[40px] items-center gap-2 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] px-4 py-2 text-xs font-medium text-[color:var(--nyxo-text)] transition hover:bg-[color:var(--nyxo-surface-2)] disabled:opacity-50"
+                  >
+                    <span>{t(lang, 'الموسم المحدد فقط', 'Selected season only')}</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-[color:var(--nyxo-border)] pt-4">
+                <button
+                  type="button"
+                  onClick={handleRejectCandidate}
+                  disabled={isSaving}
+                  className="min-h-[40px] rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] px-4 py-2 text-xs font-medium text-[color:var(--nyxo-text-muted)] hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] disabled:opacity-50"
+                >
+                  {t(lang, 'لا، ليس هذا', 'No, try another')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSave(false)}
+                  disabled={isSaving}
+                  className="inline-flex min-h-[40px] items-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-5 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] disabled:opacity-50"
+                >
+                  {isSaving ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      <span>{t(lang, 'جاري الحفظ...', 'Saving...')}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Plus className="h-4 w-4" />
+                      <span>{t(lang, 'نعم، أضف لمكتبتي وابدأ المشاهدة', 'Add to Library & Watch')}</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

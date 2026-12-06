@@ -1,0 +1,212 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user or admin profile stored under users/{userId}",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "photoURL": { "type": "string", "maxLength": 1000 },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "status": { "type": "string", "enum": ["pending", "approved", "banned"] },
+        "trustedDeviceCount": { "type": "integer" },
+        "trustedDeviceIds": { "type": "array" },
+        "trustedDeviceLabels": { "type": "array" },
+        "lastDeviceId": { "type": "string", "maxLength": 128 },
+        "lastDeviceLabel": { "type": "string", "maxLength": 160 },
+        "currentWatchingTitle": { "type": "string", "maxLength": 200 },
+        "currentWatchingMeta": { "type": "string", "maxLength": 200 },
+        "currentWatchingAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "username",
+        "displayName",
+        "email",
+        "role",
+        "status",
+        "trustedDeviceCount",
+        "trustedDeviceIds",
+        "trustedDeviceLabels",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminSecurity": {
+      "title": "AdminSecurity",
+      "description": "Admin-only PIN hash and salt stored at admin/security",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "pinHash": { "type": "string", "minLength": 16, "maxLength": 256 },
+        "pinSalt": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "pinHash", "pinSalt", "updatedBy", "createdAt", "updatedAt"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Silent telemetry for user watch state, search misses, source failures, and device alerts",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "eventType": {
+          "type": "string",
+          "enum": ["search_miss", "source_error", "playback_error", "watching", "new_device_attempt", "signup_otp"]
+        },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "detail": { "type": "string", "maxLength": 800 },
+        "deviceId": { "type": "string", "maxLength": 128 },
+        "deviceLabel": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "username", "eventType", "summary", "createdAt"]
+    },
+    "LibraryMedia": {
+      "title": "LibraryMedia",
+      "description": "Saved movie, series, anime, or cartoon card with watch progress",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "originalTitle": { "type": "string", "maxLength": 200 },
+        "mediaType": { "type": "string", "enum": ["movie", "series", "anime", "cartoon"] },
+        "year": { "type": "integer" },
+        "totalEpisodes": { "type": "integer" },
+        "totalSeasons": { "type": "integer" },
+        "loadedSeasonsCount": { "type": "integer" },
+        "subtitleLanguage": { "type": "string", "maxLength": 80 },
+        "posterUrl": { "type": "string", "maxLength": 1200 },
+        "backdropUrl": { "type": "string", "maxLength": 1200 },
+        "synopsis": { "type": "string", "maxLength": 3000 },
+        "rating": { "type": "string", "maxLength": 24 },
+        "genres": { "type": "array" },
+        "externalId": { "type": "string", "maxLength": 120 },
+        "imdbId": { "type": "string", "maxLength": 40 },
+        "tmdbId": { "type": "string", "maxLength": 40 },
+        "logoUrl": { "type": "string", "maxLength": 1200 },
+        "provider": { "type": "string", "maxLength": 60 },
+        "hasMoreSeasons": { "type": "boolean" },
+        "lastWatchedSeason": { "type": "integer" },
+        "lastWatchedEpisode": { "type": "integer" },
+        "lastWatchedEpisodeTitle": { "type": "string", "maxLength": 240 },
+        "lastPositionSeconds": { "type": "number" },
+        "lastDurationSeconds": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "title",
+        "mediaType",
+        "year",
+        "totalEpisodes",
+        "totalSeasons",
+        "loadedSeasonsCount",
+        "subtitleLanguage",
+        "hasMoreSeasons",
+        "lastWatchedSeason",
+        "lastWatchedEpisode",
+        "lastPositionSeconds",
+        "lastDurationSeconds",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MediaSeason": {
+      "title": "MediaSeason",
+      "description": "Season containing ordered episodes and stream/subtitle metadata",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "mediaId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "seasonNumber": { "type": "integer" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "year": { "type": "integer" },
+        "episodeCount": { "type": "integer" },
+        "subtitleStatus": { "type": "string", "maxLength": 80 },
+        "episodes": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "mediaId",
+        "seasonNumber",
+        "title",
+        "episodeCount",
+        "subtitleStatus",
+        "episodes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PendingOtp": {
+      "title": "PendingOtp",
+      "description": "Server-issued 90-second single-use OTP request readable strictly by Admin",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "requestType": { "type": "string", "enum": ["signup", "new_device"] },
+        "deviceId": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "deviceLabel": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "ip": { "type": "string", "maxLength": 64 },
+        "code": { "type": "string", "minLength": 6, "maxLength": 6, "pattern": "^\\d{6}$" },
+        "expiresAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "uid",
+        "username",
+        "requestType",
+        "deviceId",
+        "deviceLabel",
+        "code",
+        "expiresAtMs",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user and admin profile with device trust and current watching status"
+    },
+    "/users/{userId}/library/{mediaId}": {
+      "schema": { "$ref": "#/entities/LibraryMedia" },
+      "description": "User's saved movies, series, anime, and cartoons"
+    },
+    "/users/{userId}/library/{mediaId}/seasons/{seasonId}": {
+      "schema": { "$ref": "#/entities/MediaSeason" },
+      "description": "Season episode lists for a library entry"
+    },
+    "/admin/{docId}": {
+      "schema": { "$ref": "#/entities/AdminSecurity" },
+      "description": "Admin-only PIN hash vault"
+    },
+    "/activity_logs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "Write-only user error and watch telemetry readable only by Admin"
+    },
+    "/pending_otps/{otpId}": {
+      "schema": { "$ref": "#/entities/PendingOtp" },
+      "description": "Write-once 90s OTP challenge readable and deletable strictly by Admin"
+    }
+  }
+}

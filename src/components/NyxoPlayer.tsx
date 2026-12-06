@@ -1,0 +1,2059 @@
+import { memo, useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import Hls from 'hls.js';
+import {
+  AlertCircle,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  ExternalLink,
+  Link2,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Subtitles,
+  Wand2,
+  X,
+} from 'lucide-react';
+import type { SourceType, SubtitleTrackOption, WebSourceLink } from '../types/media';
+import { normalizeVideoSource } from '../lib/formatTime';
+import {
+  cleanSubtitleCueText,
+  decodeSubtitleBuffer,
+  isSubtitlePromoOrAdBlock,
+} from '../lib/subtitleSanitizer';
+import { t, type AppLang } from '../lib/i18n';
+
+export interface SubtitleResyncResult {
+  ok: boolean;
+  action?: string;
+  recommendedOffsetSec?: number;
+  confidence?: number;
+  sameRawTrack?: boolean;
+  message: string;
+}
+
+interface NyxoPlayerProps {
+  title: string;
+  episodeBadge?: string;
+  sourceUrl: string;
+  sourceType: SourceType;
+  subtitleUrl?: string;
+  initialTime?: number;
+  isArabicOrigin?: boolean;
+  webSources?: WebSourceLink[];
+  availableSubtitles?: SubtitleTrackOption[];
+  isSearchingSources?: boolean;
+  sourceFetchError?: string;
+  isResyncingSubtitles?: boolean;
+  preferredSubLang?: string;
+  onChangeSubLang?: (lang: string) => void;
+  onResyncSubtitles?: (opts?: {
+    currentTimeSec?: number;
+    currentOffsetSec?: number;
+    silent?: boolean;
+  }) => Promise<SubtitleResyncResult | void>;
+  onSearchSources?: () => void;
+  onChangeSource: (url: string, sourceType: SourceType, subtitleUrl?: string) => void;
+  onFailoverSource?: (failedUrl: string) => boolean;
+  onProgress?: (currentTime: number, duration: number) => void;
+  hasPrevEpisode?: boolean;
+  hasNextEpisode?: boolean;
+  onPrevEpisode?: () => void;
+  onNextEpisode?: () => void;
+  lang?: AppLang;
+}
+
+interface VttCue {
+  start: number;
+  end: number;
+  text: string;
+}
+
+interface VideoFrameBounds {
+  bottomOffsetPx: number;
+  horizontalInsetPx: number;
+}
+
+type SubtitleSize = 'sm' | 'md' | 'lg';
+
+const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
+
+function formatOffsetLabel(val: number, lang: AppLang = 'ar'): string {
+  const unit = t(lang, 'ث', 's');
+  if (Math.abs(val) < 0.05) return `0.0 ${unit}`;
+  return `${val > 0 ? '+' : ''}${val.toFixed(1)} ${unit}`;
+}
+
+function formatDownloadsCount(cnt?: number, lang: AppLang = 'ar'): string {
+  if (!cnt || cnt <= 0) return '';
+  const suffix = t(lang, 'تحميل', 'downloads');
+  if (cnt >= 1000) return `${(cnt / 1000).toFixed(cnt >= 10000 ? 0 : 1)}K ${suffix}`;
+  return `${cnt} ${suffix}`;
+}
+
+function isHlsUrl(url: string): boolean {
+  return (
+    /\/api\/stream\/hls/i.test(url) ||
+    /\.m3u8(\?|$)/i.test(url) ||
+    /\/playlist\.m3u8/i.test(url)
+  );
+}
+
+function normalizeSubtitleFetchUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('blob:') || trimmed.startsWith('/api/')) return trimmed;
+  if (/^https?:\/\//i.test(trimmed)) {
+    return `/api/subtitles/vtt?url=${encodeURIComponent(trimmed)}`;
+  }
+  return trimmed;
+}
+
+function decodeSubtitleBytes(bytes: Uint8Array): string {
+  return decodeSubtitleBuffer(bytes);
+}
+
+function parseSubtitleTimestamp(raw: string): number {
+  const clean = raw.trim().replace(',', '.');
+  const parts = clean.split(':');
+  if (parts.length === 3) {
+    return (
+      (parseFloat(parts[0]) || 0) * 3600 +
+      (parseFloat(parts[1]) || 0) * 60 +
+      (parseFloat(parts[2]) || 0)
+    );
+  }
+  if (parts.length === 2) {
+    return (parseFloat(parts[0]) || 0) * 60 + (parseFloat(parts[1]) || 0);
+  }
+  return parseFloat(clean) || 0;
+}
+
+function parseSubtitleCues(rawText: string): VttCue[] {
+  const normalized = rawText.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  const blocks = normalized.split(/\n{2,}/);
+  const cues: VttCue[] = [];
+
+  for (const block of blocks) {
+    const lines = block
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) continue;
+
+    const timingIdx = lines.findIndex((l) => l.includes('-->'));
+    if (timingIdx === -1) continue;
+
+    const [startRaw, endAndSettings] = lines[timingIdx].split('-->');
+    if (!startRaw || !endAndSettings) continue;
+
+    const endRaw = endAndSettings.trim().split(/\s+/)[0];
+    const start = parseSubtitleTimestamp(startRaw);
+    const end = parseSubtitleTimestamp(endRaw);
+    const rawBody = lines.slice(timingIdx + 1).join('\n');
+    if (isSubtitlePromoOrAdBlock(rawBody)) continue;
+    const text = cleanSubtitleCueText(rawBody);
+
+    if (text && end >= start) {
+      cues.push({ start, end, text });
+    }
+  }
+  cues.sort((a, b) => a.start - b.start || a.end - b.end);
+  return cues;
+}
+
+const AUTO_VIDEO_SUB_LEAD_SEC = 0.05;
+const AUTO_EMBED_SUB_LEAD_SEC = 0.08;
+
+function findCueTextAtTime(cues: VttCue[], t: number): string {
+  if (cues.length === 0) return '';
+  const target = Math.max(0, t);
+
+  // Binary search for rightmost cue with start <= target
+  let lo = 0;
+  let hi = cues.length - 1;
+  let rightMostStartIdx = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cues[mid].start <= target) {
+      rightMostStartIdx = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  if (rightMostStartIdx < 0) return '';
+
+  const active: string[] = [];
+  const scanStart = Math.max(0, rightMostStartIdx - 6);
+  for (let i = scanStart; i <= rightMostStartIdx; i++) {
+    const c = cues[i];
+    if (target >= c.start && target <= c.end) {
+      if (!active.includes(c.text)) active.push(c.text);
+      if (active.length >= 3) break;
+    }
+  }
+  return active.join('\n');
+}
+
+interface AutoSubtitleLayerProps {
+  videoRef: RefObject<HTMLVideoElement | null>;
+  sourceType: SourceType;
+  cues: VttCue[];
+  subEnabled: boolean;
+  subLoading: boolean;
+  subSizeClass: string;
+  frameBounds: VideoFrameBounds;
+  embedTime: number;
+  offsetSec: number;
+  lang: AppLang;
+}
+
+const AutoSubtitleLayer = memo(function AutoSubtitleLayer({
+  videoRef,
+  sourceType,
+  cues,
+  subEnabled,
+  subLoading,
+  subSizeClass,
+  frameBounds,
+  embedTime,
+  offsetSec,
+  lang,
+}: AutoSubtitleLayerProps) {
+  const [activeCueText, setActiveCueText] = useState('');
+
+  useEffect(() => {
+    if (!subEnabled || cues.length === 0) {
+      setActiveCueText('');
+      return;
+    }
+
+    if (sourceType !== 'video') {
+      const next = findCueTextAtTime(cues, embedTime + AUTO_EMBED_SUB_LEAD_SEC + offsetSec);
+      setActiveCueText((prev) => (prev === next ? prev : next));
+      return;
+    }
+
+    const v = videoRef.current;
+    if (!v) return;
+
+    const syncNow = () => {
+      const next = findCueTextAtTime(cues, v.currentTime + AUTO_VIDEO_SUB_LEAD_SEC + offsetSec);
+      setActiveCueText((prev) => (prev === next ? prev : next));
+    };
+
+    syncNow();
+    let rafId: number | null = null;
+
+    const tick = () => {
+      syncNow();
+      if (!v.paused && !v.ended) {
+        rafId = window.requestAnimationFrame(tick);
+      } else {
+        rafId = null;
+      }
+    };
+
+    const startTick = () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(tick);
+    };
+    const stopTick = () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    };
+
+    const onPlay = () => {
+      syncNow();
+      startTick();
+    };
+    const onPauseOrEnd = () => {
+      stopTick();
+      syncNow();
+    };
+
+    if (!v.paused && !v.ended) {
+      startTick();
+    }
+
+    v.addEventListener('timeupdate', syncNow);
+    v.addEventListener('seeking', syncNow);
+    v.addEventListener('seeked', syncNow);
+    v.addEventListener('ratechange', syncNow);
+    v.addEventListener('play', onPlay);
+    v.addEventListener('pause', onPauseOrEnd);
+    v.addEventListener('ended', onPauseOrEnd);
+
+    return () => {
+      stopTick();
+      v.removeEventListener('timeupdate', syncNow);
+      v.removeEventListener('seeking', syncNow);
+      v.removeEventListener('seeked', syncNow);
+      v.removeEventListener('ratechange', syncNow);
+      v.removeEventListener('play', onPlay);
+      v.removeEventListener('pause', onPauseOrEnd);
+      v.removeEventListener('ended', onPauseOrEnd);
+    };
+  }, [videoRef, sourceType, cues, subEnabled, embedTime, offsetSec]);
+
+  const hasExistingCues = cues.length > 0;
+  if (!subEnabled || (!activeCueText && (!subLoading || hasExistingCues))) {
+    return null;
+  }
+
+  return (
+    <div
+      style={{
+        bottom: `${frameBounds.bottomOffsetPx}px`,
+        left: `${frameBounds.horizontalInsetPx}px`,
+        right: `${frameBounds.horizontalInsetPx}px`,
+      }}
+      className="pointer-events-none absolute z-20 flex justify-center transition-[bottom,left,right] duration-150"
+    >
+      {subLoading && !hasExistingCues ? (
+        <span className="rounded-lg bg-black/80 px-3 py-1 text-xs text-zinc-300">
+          {t(lang, 'جاري تجهيز الترجمة المختارة...', 'Loading selected subtitle track...')}
+        </span>
+      ) : (
+        <p
+          dir="rtl"
+          className={`max-w-4xl whitespace-pre-line rounded-lg bg-black/80 px-4 py-1.5 text-center font-bold leading-relaxed text-white shadow-[0_2px_16px_rgba(0,0,0,0.95)] ${subSizeClass}`}
+        >
+          {activeCueText}
+        </p>
+      )}
+    </div>
+  );
+});
+
+export function NyxoPlayer({
+  title,
+  episodeBadge,
+  sourceUrl,
+  sourceType,
+  subtitleUrl = '',
+  initialTime = 0,
+  isArabicOrigin = false,
+  webSources = [],
+  availableSubtitles = [],
+  isSearchingSources = false,
+  sourceFetchError = '',
+  isResyncingSubtitles = false,
+  preferredSubLang = 'ar',
+  onChangeSubLang,
+  onResyncSubtitles,
+  onSearchSources,
+  onChangeSource,
+  onFailoverSource,
+  onProgress,
+  hasPrevEpisode = false,
+  hasNextEpisode = false,
+  onPrevEpisode,
+  onNextEpisode,
+  lang = 'ar',
+}: NyxoPlayerProps) {
+  const playerWrapperRef = useRef<HTMLDivElement | null>(null);
+  const viewportBoxRef = useRef<HTMLDivElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const lastProgressSaveRef = useRef(0);
+  const hasNativePostMessageTimeRef = useRef(false);
+  const hudTimerRef = useRef<number | null>(null);
+  const onFailoverRef = useRef(onFailoverSource);
+  onFailoverRef.current = onFailoverSource;
+  const onProgressRef = useRef(onProgress);
+  onProgressRef.current = onProgress;
+  const initialTimeRef = useRef(initialTime);
+  initialTimeRef.current = initialTime;
+
+  const [selectedRemoteSubUrl, setSelectedRemoteSubUrl] = useState('');
+  const lastWorkingSubUrlRef = useRef('');
+  const [cues, setCues] = useState<VttCue[]>([]);
+  const [subLoading, setSubLoading] = useState(false);
+  const [subTrackError, setSubTrackError] = useState('');
+
+  // Pre-play subtitle question state (per episode/work)
+  const episodeSessionKey = `${title}::${episodeBadge || ''}::${isArabicOrigin ? 'ar' : 'fg'}`;
+  const [subPromptAnswered, setSubPromptAnswered] = useState<boolean>(isArabicOrigin);
+  const subPromptAnsweredRef = useRef(subPromptAnswered);
+  subPromptAnsweredRef.current = subPromptAnswered;
+  const [subEnabled, setSubEnabled] = useState<boolean>(!isArabicOrigin);
+  const [subSize, setSubSize] = useState<SubtitleSize>('md');
+  const [showSubMenu, setShowSubMenu] = useState(false);
+  const subMenuContainerRef = useRef<HTMLDivElement | null>(null);
+  const [subtitleOffsetSec, setSubtitleOffsetSec] = useState(0);
+  const [detectedDriftPrompt, setDetectedDriftPrompt] = useState<{
+    recommendedOffsetSec: number;
+    message: string;
+  } | null>(null);
+  const checkedDriftKeysRef = useRef<Set<string>>(new Set());
+  const manualOffsetTouchedRef = useRef(false);
+
+  const [embedPlaybackTime, setEmbedPlaybackTime] = useState(initialTime || 0);
+  const [durationDisplay, setDurationDisplay] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const playbackRateRef = useRef(playbackRate);
+  playbackRateRef.current = playbackRate;
+  const [autoNextCountdown, setAutoNextCountdown] = useState<number | null>(null);
+  const [embedAutoClockActive, setEmbedAutoClockActive] = useState(false);
+  const [videoError, setVideoError] = useState('');
+
+  const [showManualLinkBox, setShowManualLinkBox] = useState(false);
+  const [manualUrlInput, setManualUrlInput] = useState('');
+
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+  const [isViewportFullscreen, setIsViewportFullscreen] = useState(false);
+  const [hudVisible, setHudVisible] = useState(true);
+  const [osdText, setOsdText] = useState('');
+  const osdTimerRef = useRef<number | null>(null);
+
+  const showOsd = useCallback((text: string) => {
+    setOsdText(text);
+    if (osdTimerRef.current !== null) {
+      window.clearTimeout(osdTimerRef.current);
+    }
+    osdTimerRef.current = window.setTimeout(() => {
+      setOsdText('');
+    }, 2400);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (osdTimerRef.current !== null) {
+        window.clearTimeout(osdTimerRef.current);
+      }
+    };
+  }, []);
+
+  const [frameBounds, setFrameBounds] = useState<VideoFrameBounds>({
+    bottomOffsetPx: 52,
+    horizontalInsetPx: 16,
+  });
+
+  const effectiveUrl = sourceUrl;
+  const effectiveSourceType = sourceType;
+  const effectiveSubUrl =
+    selectedRemoteSubUrl ||
+    subtitleUrl ||
+    availableSubtitles.find((s) => s.lang === preferredSubLang)?.vttUrl ||
+    availableSubtitles[0]?.vttUrl ||
+    '';
+
+  const offsetStorageKey = effectiveSubUrl
+    ? `nyxo_sub_offset::${episodeSessionKey}::${effectiveSubUrl}`
+    : '';
+
+  const applySubtitleOffset = useCallback(
+    (nextVal: number, osdLabel?: string) => {
+      const clamped = Math.max(-120, Math.min(120, Math.round(nextVal * 10) / 10));
+      const clean = Math.abs(clamped) < 0.05 ? 0 : clamped;
+      manualOffsetTouchedRef.current = true;
+      setSubtitleOffsetSec(clean);
+      setDetectedDriftPrompt(null);
+      if (offsetStorageKey) {
+        try {
+          if (clean === 0) {
+            window.localStorage.removeItem(offsetStorageKey);
+          } else {
+            window.localStorage.setItem(offsetStorageKey, String(clean));
+          }
+        } catch {
+          // ignore storage quota errors
+        }
+      }
+      if (osdLabel) showOsd(osdLabel);
+    },
+    [offsetStorageKey, showOsd]
+  );
+
+  const handleAutoResyncClick = useCallback(async () => {
+    if (!onResyncSubtitles || isResyncingSubtitles) return;
+    setSubPromptAnswered(true);
+    setSubEnabled(true);
+    const curTime =
+      effectiveSourceType === 'video' ? videoRef.current?.currentTime ?? 0 : embedPlaybackTime;
+    const result = await onResyncSubtitles({
+      currentTimeSec: Math.floor(curTime),
+      currentOffsetSec: subtitleOffsetSec,
+    });
+    if (result && typeof result.recommendedOffsetSec === 'number') {
+      applySubtitleOffset(result.recommendedOffsetSec);
+    } else if (result && !result.sameRawTrack && result.action === 'switched_track') {
+      applySubtitleOffset(0);
+    }
+    if (result && typeof result.message === 'string' && result.message) {
+      showOsd(result.message);
+    } else {
+      showOsd(t(lang, 'تم فحص وضبط مزامنة الترجمة تلقائياً', 'Subtitle timing checked and synced automatically'));
+    }
+  }, [
+    onResyncSubtitles,
+    isResyncingSubtitles,
+    effectiveSourceType,
+    embedPlaybackTime,
+    subtitleOffsetSec,
+    applySubtitleOffset,
+    showOsd,
+  ]);
+
+  const isFullscreenActive = isNativeFullscreen || isViewportFullscreen;
+
+  const recomputeVideoFrameBounds = useCallback(() => {
+    const box = viewportBoxRef.current;
+    if (!box) return;
+    const cw = box.clientWidth;
+    const ch = box.clientHeight;
+    if (!cw || !ch) return;
+
+    const v = videoRef.current;
+    const vw = v?.videoWidth || 0;
+    const vh = v?.videoHeight || 0;
+
+    let bottomBarPx = 0;
+    let sideBarPx = 0;
+
+    if (effectiveSourceType === 'video' && vw > 0 && vh > 0) {
+      const containerAspect = cw / ch;
+      const videoAspect = vw / vh;
+      if (containerAspect > videoAspect) {
+        // Pillarboxed (e.g. 4:3 anime inside 16:9 / fullscreen)
+        const renderedW = ch * videoAspect;
+        sideBarPx = Math.max(0, (cw - renderedW) / 2);
+      } else {
+        // Letterboxed (e.g. cinema 2.39:1 inside 16:9 or portrait fullscreen)
+        const renderedH = cw / videoAspect;
+        bottomBarPx = Math.max(0, (ch - renderedH) / 2);
+      }
+    }
+
+    const controlsClearance =
+      effectiveSourceType === 'video'
+        ? isFullscreenActive && isPlaying && !hudVisible
+          ? 24
+          : 54
+        : 44;
+
+    setFrameBounds((prev) => {
+      const nextBottom = Math.round(Math.max(bottomBarPx + 18, controlsClearance));
+      const nextInset = Math.round(sideBarPx + 16);
+      if (prev.bottomOffsetPx === nextBottom && prev.horizontalInsetPx === nextInset) {
+        return prev;
+      }
+      return { bottomOffsetPx: nextBottom, horizontalInsetPx: nextInset };
+    });
+  }, [effectiveSourceType, isFullscreenActive, isPlaying, hudVisible]);
+
+  const recomputeBoundsRef = useRef(recomputeVideoFrameBounds);
+  recomputeBoundsRef.current = recomputeVideoFrameBounds;
+
+  useEffect(() => {
+    recomputeVideoFrameBounds();
+    const box = viewportBoxRef.current;
+    if (!box || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => recomputeVideoFrameBounds());
+    observer.observe(box);
+    window.addEventListener('resize', recomputeVideoFrameBounds);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', recomputeVideoFrameBounds);
+    };
+  }, [recomputeVideoFrameBounds]);
+
+  const wakeHud = useCallback(() => {
+    setHudVisible(true);
+    if (hudTimerRef.current !== null) {
+      window.clearTimeout(hudTimerRef.current);
+    }
+    hudTimerRef.current = window.setTimeout(() => {
+      setHudVisible(false);
+    }, 2200);
+  }, []);
+
+  useEffect(() => {
+    if (isFullscreenActive) {
+      wakeHud();
+    } else if (hudTimerRef.current !== null) {
+      window.clearTimeout(hudTimerRef.current);
+      setHudVisible(true);
+    }
+    return () => {
+      if (hudTimerRef.current !== null) {
+        window.clearTimeout(hudTimerRef.current);
+      }
+    };
+  }, [isFullscreenActive, wakeHud]);
+
+  // Close subtitle menu when clicking outside or pressing Escape
+  useEffect(() => {
+    if (!showSubMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        subMenuContainerRef.current &&
+        !subMenuContainerRef.current.contains(e.target as Node)
+      ) {
+        setShowSubMenu(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowSubMenu(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [showSubMenu]);
+
+  // Reset per episode/work (ask pre-play Arabic subtitle question for foreign content)
+  useEffect(() => {
+    setSelectedRemoteSubUrl('');
+    lastWorkingSubUrlRef.current = '';
+    setSubTrackError('');
+    setShowSubMenu(false);
+    setShowManualLinkBox(false);
+    setSubPromptAnswered(isArabicOrigin);
+    setSubEnabled(!isArabicOrigin);
+    setAutoNextCountdown(null);
+    setDetectedDriftPrompt(null);
+    manualOffsetTouchedRef.current = false;
+  }, [episodeSessionKey, isArabicOrigin]);
+
+  // Restore saved subtitle timing offset per episode & track
+  useEffect(() => {
+    setDetectedDriftPrompt(null);
+    manualOffsetTouchedRef.current = false;
+    if (!offsetStorageKey) {
+      setSubtitleOffsetSec(0);
+      return;
+    }
+    try {
+      const saved = window.localStorage.getItem(offsetStorageKey);
+      const parsed = saved !== null ? parseFloat(saved) : 0;
+      if (Number.isFinite(parsed) && Math.abs(parsed) >= 0.05 && Math.abs(parsed) <= 120) {
+        setSubtitleOffsetSec(Math.round(parsed * 10) / 10);
+        manualOffsetTouchedRef.current = true;
+      } else {
+        setSubtitleOffsetSec(0);
+      }
+    } catch {
+      setSubtitleOffsetSec(0);
+    }
+  }, [offsetStorageKey]);
+
+  // Reset stream-level playback state whenever sourceUrl changes
+  useEffect(() => {
+    setVideoError('');
+    setEmbedPlaybackTime(initialTime || 0);
+    setEmbedAutoClockActive(false);
+    setIsPlaying(false);
+    setAutoNextCountdown(null);
+    setDetectedDriftPrompt(null);
+    hasNativePostMessageTimeRef.current = false;
+  }, [sourceUrl, effectiveSourceType, initialTime]);
+
+  // Sync playbackRate to HTML5 video element
+  useEffect(() => {
+    if (videoRef.current && effectiveSourceType === 'video') {
+      videoRef.current.playbackRate = playbackRate;
+    }
+  }, [playbackRate, effectiveSourceType, effectiveUrl]);
+
+  // One-shot silent background audio/subtitle drift detection on video playback start
+  useEffect(() => {
+    if (
+      effectiveSourceType !== 'video' ||
+      !effectiveUrl ||
+      isArabicOrigin ||
+      !subEnabled ||
+      cues.length === 0 ||
+      !effectiveSubUrl ||
+      !isPlaying ||
+      !onResyncSubtitles ||
+      manualOffsetTouchedRef.current ||
+      Math.abs(subtitleOffsetSec) >= 0.05
+    ) {
+      return;
+    }
+    const checkKey = `${episodeSessionKey}::${effectiveUrl}::${effectiveSubUrl}`;
+    if (checkedDriftKeysRef.current.has(checkKey)) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      if (cancelled || manualOffsetTouchedRef.current) return;
+      checkedDriftKeysRef.current.add(checkKey);
+      const curTime = Math.floor(videoRef.current?.currentTime ?? 0);
+      const result = await onResyncSubtitles({
+        currentTimeSec: curTime,
+        currentOffsetSec: 0,
+        silent: true,
+      });
+      if (cancelled || manualOffsetTouchedRef.current || !result) return;
+      if (
+        typeof result.recommendedOffsetSec === 'number' &&
+        (result.confidence ?? 0) >= 0.52 &&
+        Math.abs(result.recommendedOffsetSec) >= 0.7
+      ) {
+        setDetectedDriftPrompt({
+          recommendedOffsetSec: result.recommendedOffsetSec,
+          message: result.message || '',
+        });
+      }
+    }, 1200);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    effectiveSourceType,
+    effectiveUrl,
+    isArabicOrigin,
+    subEnabled,
+    cues.length,
+    effectiveSubUrl,
+    isPlaying,
+    onResyncSubtitles,
+    subtitleOffsetSec,
+    episodeSessionKey,
+  ]);
+
+  // Auto-next episode countdown timer
+  useEffect(() => {
+    if (autoNextCountdown === null) return;
+    if (autoNextCountdown <= 0) {
+      setAutoNextCountdown(null);
+      onNextEpisode?.();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setAutoNextCountdown((c) => (c !== null ? c - 1 : null));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [autoNextCountdown, onNextEpisode]);
+
+  const handleAnswerSubtitlePrompt = (enableSubs: boolean) => {
+    setSubEnabled(enableSubs);
+    setSubPromptAnswered(true);
+    if (effectiveSourceType === 'video' && videoRef.current) {
+      videoRef.current.play().catch(() => {
+        // user can press native play button if browser blocks programmatic play
+      });
+    }
+  };
+
+  // Fullscreen & keyboard shortcuts
+  const toggleFullscreen = useCallback(async () => {
+    if (isNativeFullscreen) {
+      try {
+        await document.exitFullscreen();
+      } catch {
+        setIsNativeFullscreen(false);
+      }
+      return;
+    }
+    if (isViewportFullscreen) {
+      setIsViewportFullscreen(false);
+      return;
+    }
+    const wrapper = playerWrapperRef.current;
+    if (wrapper && typeof wrapper.requestFullscreen === 'function') {
+      try {
+        await wrapper.requestFullscreen();
+        return;
+      } catch {
+        // Fallback to viewport fullscreen when nested iframe blocks native fullscreen
+      }
+    }
+    setIsViewportFullscreen(true);
+  }, [isNativeFullscreen, isViewportFullscreen]);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      const fsEl = document.fullscreenElement;
+      setIsNativeFullscreen(
+        Boolean(
+          fsEl &&
+            (fsEl === playerWrapperRef.current || fsEl === iframeRef.current)
+        )
+      );
+      window.setTimeout(recomputeVideoFrameBounds, 50);
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        target?.isContentEditable ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.altKey
+      ) {
+        return;
+      }
+
+      const code = e.code;
+
+      if (e.key === 'Escape' && isViewportFullscreen) {
+        setIsViewportFullscreen(false);
+        return;
+      }
+
+      if (code === 'KeyF') {
+        e.preventDefault();
+        toggleFullscreen();
+        return;
+      }
+
+      if (code === 'KeyC') {
+        e.preventDefault();
+        setSubPromptAnswered(true);
+        setSubEnabled((prev) => {
+          const next = !prev;
+          showOsd(next ? t(lang, 'الترجمة: مفعّلة', 'Subtitles: On') : t(lang, 'الترجمة: متوقفة', 'Subtitles: Off'));
+          return next;
+        });
+        return;
+      }
+
+      if (code === 'BracketRight' && cues.length > 0) {
+        e.preventDefault();
+        const nextVal = Math.round((subtitleOffsetSec + 0.2) * 10) / 10;
+        applySubtitleOffset(nextVal, `${t(lang, 'توقيت الترجمة:', 'Subtitle sync:')} ${formatOffsetLabel(nextVal, lang)}`);
+        return;
+      }
+
+      if (code === 'BracketLeft' && cues.length > 0) {
+        e.preventDefault();
+        const nextVal = Math.round((subtitleOffsetSec - 0.2) * 10) / 10;
+        applySubtitleOffset(nextVal, `${t(lang, 'توقيت الترجمة:', 'Subtitle sync:')} ${formatOffsetLabel(nextVal, lang)}`);
+        return;
+      }
+
+      if (e.shiftKey && code === 'KeyN' && hasNextEpisode && onNextEpisode) {
+        e.preventDefault();
+        onNextEpisode();
+        return;
+      }
+      if (e.shiftKey && code === 'KeyP' && hasPrevEpisode && onPrevEpisode) {
+        e.preventDefault();
+        onPrevEpisode();
+        return;
+      }
+
+      const v = videoRef.current;
+      if (effectiveSourceType !== 'video' || !v || !effectiveUrl) return;
+
+      if (code === 'Space' || code === 'KeyK') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!subPromptAnsweredRef.current) {
+          setSubPromptAnswered(true);
+        }
+        if (v.paused || v.ended) {
+          v.play().catch(() => {});
+          showOsd(t(lang, 'تشغيل', 'Play'));
+        } else {
+          v.pause();
+          showOsd(t(lang, 'إيقاف مؤقت', 'Pause'));
+        }
+        return;
+      }
+
+      if (code === 'ArrowRight' || code === 'KeyL') {
+        e.preventDefault();
+        e.stopPropagation();
+        const step = code === 'KeyL' ? 10 : 5;
+        const maxDur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : v.currentTime + step;
+        v.currentTime = Math.min(maxDur, v.currentTime + step);
+        showOsd(`+${step} ${t(lang, 'ث', 's')}`);
+        return;
+      }
+
+      if (code === 'ArrowLeft' || code === 'KeyJ') {
+        e.preventDefault();
+        e.stopPropagation();
+        const step = code === 'KeyJ' ? 10 : 5;
+        v.currentTime = Math.max(0, v.currentTime - step);
+        showOsd(`-${step} ${t(lang, 'ث', 's')}`);
+        return;
+      }
+
+      if (code === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        v.muted = false;
+        v.volume = Math.min(1, Number((v.volume + 0.1).toFixed(2)));
+        showOsd(`${t(lang, 'الصوت', 'Volume')} ${Math.round(v.volume * 100)}%`);
+        return;
+      }
+
+      if (code === 'ArrowDown') {
+        e.preventDefault();
+        e.stopPropagation();
+        v.volume = Math.max(0, Number((v.volume - 0.1).toFixed(2)));
+        showOsd(v.volume === 0 ? t(lang, 'كتم الصوت', 'Muted') : `${t(lang, 'الصوت', 'Volume')} ${Math.round(v.volume * 100)}%`);
+        return;
+      }
+
+      if (code === 'KeyM') {
+        e.preventDefault();
+        e.stopPropagation();
+        v.muted = !v.muted;
+        showOsd(v.muted ? t(lang, 'كتم الصوت', 'Muted') : `${t(lang, 'الصوت', 'Volume')} ${Math.round(v.volume * 100)}%`);
+        return;
+      }
+
+      if (/^Digit[0-9]$/.test(code) && Number.isFinite(v.duration) && v.duration > 0) {
+        e.preventDefault();
+        const pct = parseInt(code.replace('Digit', ''), 10) * 10;
+        v.currentTime = (v.duration * pct) / 100;
+        showOsd(`${pct}%`);
+      }
+    };
+
+    document.addEventListener('fullscreenchange', onFsChange);
+    // Capture phase prevents native <video controls> Space/Arrow focus double-triggering
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [
+    isViewportFullscreen,
+    toggleFullscreen,
+    recomputeVideoFrameBounds,
+    effectiveSourceType,
+    effectiveUrl,
+    hasNextEpisode,
+    hasPrevEpisode,
+    onNextEpisode,
+    onPrevEpisode,
+    showOsd,
+    cues.length,
+    subtitleOffsetSec,
+    applySubtitleOffset,
+  ]);
+
+  // Fetch & decode verified automatic subtitles
+  useEffect(() => {
+    if (!effectiveSubUrl) {
+      setCues([]);
+      return;
+    }
+    const normalizedFetchUrl = normalizeSubtitleFetchUrl(effectiveSubUrl);
+    const timeoutMs = normalizedFetchUrl.includes('/api/subtitles/natural') ? 65_000 : 20_000;
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+    let cancelled = false;
+    setSubLoading(true);
+    fetch(normalizedFetchUrl, { signal: controller.signal, credentials: 'same-origin' })
+      .then(async (res) => {
+        if (!res.ok) {
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          let errMsg = '';
+          if (ct.includes('application/json')) {
+            const j = await res.json().catch(() => null);
+            if (typeof j?.error === 'string') errMsg = j.error;
+          }
+          throw new Error(errMsg || t(lang, 'تعذر تحميل ملف الترجمة المختار', 'Failed to load selected subtitle file'));
+        }
+        const buf = new Uint8Array(await res.arrayBuffer());
+        return decodeSubtitleBytes(buf);
+      })
+      .then((text) => {
+        if (cancelled) return;
+        const parsed = text ? parseSubtitleCues(text) : [];
+        if (parsed.length > 0) {
+          lastWorkingSubUrlRef.current = effectiveSubUrl;
+          setSubTrackError('');
+          setCues(parsed);
+        } else if (lastWorkingSubUrlRef.current && effectiveSubUrl !== lastWorkingSubUrlRef.current) {
+          setSelectedRemoteSubUrl(lastWorkingSubUrlRef.current);
+          const msg = t(lang, 'ملف الترجمة فارغ — تم الإبقاء على الترجمة الحالية', 'Subtitle file is empty — kept current track');
+          setSubTrackError(msg);
+          showOsd(msg);
+        } else {
+          setCues([]);
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        const isAbort = err instanceof DOMException && err.name === 'AbortError';
+        const msg = isAbort
+          ? t(lang, 'استغرق تجهيز الترجمة البديلة وقتاً طويلاً — يمكنك تجربة ملف آخر من القائمة', 'Preparing alternative subtitle timed out — try another file')
+          : err instanceof Error && err.message
+          ? err.message
+          : t(lang, 'تعذر تحميل الترجمة البديلة — تم الإبقاء على الترجمة الحالية', 'Failed to load subtitle — kept current track');
+        if (lastWorkingSubUrlRef.current && effectiveSubUrl !== lastWorkingSubUrlRef.current) {
+          setSelectedRemoteSubUrl(lastWorkingSubUrlRef.current);
+          setSubTrackError(msg);
+          showOsd(msg);
+        } else {
+          setSubTrackError(msg);
+          setCues([]);
+        }
+      })
+      .finally(() => {
+        window.clearTimeout(timeoutId);
+        if (!cancelled) setSubLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeoutId);
+      controller.abort();
+    };
+  }, [effectiveSubUrl, showOsd]);
+
+  // Direct / HLS <video> setup — strictly tied ONLY to [effectiveUrl, effectiveSourceType] so pause/play/fullscreen/HUD never destroy the buffer
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || effectiveSourceType !== 'video' || !effectiveUrl) {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+      return;
+    }
+
+    setVideoError('');
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+
+    let mediaRecoverAttempted = false;
+    let networkRecoverAttempts = 0;
+
+    const onReady = () => {
+      v.playbackRate = playbackRateRef.current;
+      const resumeAt = initialTimeRef.current;
+      if (resumeAt > 1 && Math.abs(v.currentTime - resumeAt) > 2) {
+        v.currentTime = resumeAt;
+      }
+      if (v.duration && Number.isFinite(v.duration)) {
+        setDurationDisplay(v.duration);
+      }
+      recomputeBoundsRef.current();
+      if (subPromptAnsweredRef.current) {
+        v.play().catch(() => {});
+      }
+    };
+
+    if (isHlsUrl(effectiveUrl)) {
+      if (Hls.isSupported()) {
+        const hls = new Hls({
+          enableWorker: true,
+          lowLatencyMode: false,
+          startFragPrefetch: true,
+          maxBufferLength: 60,
+          maxMaxBufferLength: 120,
+          backBufferLength: 30,
+          fragLoadingTimeOut: 20000,
+          fragLoadingMaxRetry: 6,
+          fragLoadingRetryDelay: 400,
+          fragLoadingMaxRetryTimeout: 12000,
+          manifestLoadingMaxRetry: 4,
+          levelLoadingMaxRetry: 4,
+          nudgeMaxRetry: 8,
+          xhrSetup: (xhr) => {
+            xhr.withCredentials = true;
+          },
+        });
+        hlsRef.current = hls;
+        hls.loadSource(effectiveUrl);
+        hls.attachMedia(v);
+        hls.on(Hls.Events.MANIFEST_PARSED, onReady);
+        hls.on(Hls.Events.ERROR, (_evt, data) => {
+          if (!data.fatal) return;
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRecoverAttempts < 2) {
+            networkRecoverAttempts += 1;
+            hls.startLoad();
+            return;
+          }
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !mediaRecoverAttempted) {
+            mediaRecoverAttempted = true;
+            hls.recoverMediaError();
+            return;
+          }
+          const switched = onFailoverRef.current?.(effectiveUrl);
+          if (switched) {
+            showOsd(t(lang, 'تعذر هذا السيرفر — جاري التبديل لمصدر بديل...', 'Server failed — switching to backup stream...'));
+          } else {
+            setVideoError(t(lang, 'تعذر تشغيل هذا البث حالياً. اضغط إعادة البحث لتجربة مصدر بديل.', 'Stream playback failed. Try re-searching for another source.'));
+          }
+        });
+        return () => {
+          hls.destroy();
+          hlsRef.current = null;
+        };
+      }
+      if (v.canPlayType('application/vnd.apple.mpegurl')) {
+        v.src = effectiveUrl;
+      } else {
+        setVideoError(t(lang, 'المتصفح لا يدعم تشغيل بث M3U8 مباشرة.', 'Your browser does not support M3U8 playback natively.'));
+      }
+    } else {
+      v.src = effectiveUrl;
+    }
+
+    v.addEventListener('loadedmetadata', onReady);
+    return () => {
+      v.removeEventListener('loadedmetadata', onReady);
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+    };
+  }, [effectiveUrl, effectiveSourceType]);
+
+  // PostMessage time listener for fallback embeds if direct video wasn't available
+  useEffect(() => {
+    if (effectiveSourceType === 'video' || !effectiveUrl) return;
+
+    const saveThrottled = (pos: number, dur: number, force = false) => {
+      const now = Date.now();
+      if ((force || now - lastProgressSaveRef.current > 6000) && pos > 3) {
+        lastProgressSaveRef.current = now;
+        onProgressRef.current?.(pos, dur);
+      }
+    };
+
+    let lastObservedPostTime = -1;
+
+    const handleMessage = (event: MessageEvent) => {
+      try {
+        const raw = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+        if (!raw || typeof raw !== 'object') return;
+
+        // VidLink MEDIA_DATA payload ({ type: 'MEDIA_DATA', data: { [id]: { progress: { watched, duration } } } })
+        if (raw.type === 'MEDIA_DATA' && raw.data && typeof raw.data === 'object') {
+          const entry = Object.values(raw.data).find(
+            (v: any) => v && typeof v === 'object' && v.progress && typeof v.progress.watched === 'number'
+          ) as { progress?: { watched?: number; duration?: number } } | undefined;
+          if (entry?.progress && typeof entry.progress.watched === 'number') {
+            const watched = entry.progress.watched;
+            const dur = Number(entry.progress.duration || durationDisplay || 1440);
+            hasNativePostMessageTimeRef.current = true;
+            setEmbedAutoClockActive(false);
+            setEmbedPlaybackTime(watched);
+            if (dur > 0) setDurationDisplay(dur);
+            const advancing = lastObservedPostTime >= 0 && watched > lastObservedPostTime + 0.05;
+            lastObservedPostTime = watched;
+            setIsPlaying(advancing || watched > 0.5 && advancing);
+            saveThrottled(watched, dur);
+            return;
+          }
+        }
+
+        // VidZee / standard PLAYER_EVENT payload
+        if (raw.type === 'PLAYER_EVENT' && raw.data && typeof raw.data === 'object') {
+          const evName = String(raw.data.event || '').toLowerCase();
+          const tVal = Number(raw.data.currentTime ?? raw.data.time ?? raw.data.seconds);
+          const durVal = Number(raw.data.duration || durationDisplay || 1440);
+          hasNativePostMessageTimeRef.current = true;
+          setEmbedAutoClockActive(false);
+          if (Number.isFinite(tVal) && tVal >= 0) {
+            setEmbedPlaybackTime(tVal);
+            saveThrottled(tVal, durVal);
+          }
+          if (durVal > 0 && Number.isFinite(durVal)) setDurationDisplay(durVal);
+          if (evName === 'play' || evName === 'timeupdate' || evName === 'playing') {
+            setIsPlaying(true);
+          } else if (evName === 'pause' || evName === 'ended' || evName === 'waiting') {
+            setIsPlaying(false);
+          }
+          return;
+        }
+
+        const timeCandidate =
+          raw.currentTime ?? raw.time ?? raw.seconds ?? raw.data?.currentTime ?? raw.data?.seconds;
+        if (typeof timeCandidate === 'number' && Number.isFinite(timeCandidate) && timeCandidate >= 0) {
+          hasNativePostMessageTimeRef.current = true;
+          setEmbedAutoClockActive(false);
+          setEmbedPlaybackTime(timeCandidate);
+          if (typeof raw.paused === 'boolean') {
+            setIsPlaying(!raw.paused);
+          } else if (typeof raw.playing === 'boolean') {
+            setIsPlaying(raw.playing);
+          } else {
+            const advancing = lastObservedPostTime >= 0 && timeCandidate > lastObservedPostTime + 0.05;
+            lastObservedPostTime = timeCandidate;
+            setIsPlaying(advancing);
+          }
+          const durCandidate = Number(raw.duration ?? raw.data?.duration ?? durationDisplay ?? 1440);
+          if (durCandidate > 0) setDurationDisplay(durCandidate);
+          saveThrottled(timeCandidate, durCandidate);
+        }
+      } catch {
+        // ignore non-JSON messages
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [effectiveSourceType, effectiveUrl, durationDisplay]);
+
+  const handleIframeLoad = () => {
+    if (effectiveSourceType === 'embed') {
+      if (!hasNativePostMessageTimeRef.current) {
+        setEmbedAutoClockActive(true);
+        setIsPlaying(true);
+      }
+    }
+  };
+
+  // Automatic subtitle clock for embed iframes (native <video> sync runs isolated in AutoSubtitleLayer)
+  useEffect(() => {
+    if (effectiveSourceType === 'video' || !isPlaying) return;
+    if (hasNativePostMessageTimeRef.current) {
+      const timer = window.setInterval(() => {
+        setEmbedPlaybackTime((prev) => prev + 0.05);
+      }, 50);
+      return () => window.clearInterval(timer);
+    }
+  }, [effectiveSourceType, isPlaying]);
+
+  useEffect(() => {
+    if (
+      effectiveSourceType !== 'embed' ||
+      !embedAutoClockActive ||
+      !isPlaying ||
+      hasNativePostMessageTimeRef.current
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setEmbedPlaybackTime((prev) => {
+        const next = prev + 0.1;
+        const now = Date.now();
+        if (now - lastProgressSaveRef.current > 12000 && next > 10) {
+          lastProgressSaveRef.current = now;
+          onProgressRef.current?.(next, durationDisplay || 1440);
+        }
+        return next;
+      });
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, [effectiveSourceType, embedAutoClockActive, isPlaying, durationDisplay]);
+
+  const subSizeClass =
+    subSize === 'lg'
+      ? 'text-lg sm:text-2xl'
+      : subSize === 'sm'
+      ? 'text-xs sm:text-sm'
+      : 'text-sm sm:text-lg';
+
+  const handleSubmitManualLink = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!manualUrlInput.trim()) return;
+    const norm = normalizeVideoSource(manualUrlInput);
+    onChangeSource(norm.url, norm.sourceType);
+    setManualUrlInput('');
+    setShowManualLinkBox(false);
+  };
+
+  const showPrePlaySubPrompt =
+    !isArabicOrigin && Boolean(effectiveUrl) && !subPromptAnswered && !videoError;
+
+  return (
+    <div className="w-full overflow-hidden rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border)] bg-black shadow-[0_24px_80px_rgba(0,0,0,0.85)]">
+      {/* Fullscreenable Theater Container (Edge-to-Edge Video + In-Frame Subtitles + Auto-Hiding HUD) */}
+      <div
+        ref={playerWrapperRef}
+        onMouseMove={isFullscreenActive ? wakeHud : undefined}
+        onTouchStart={isFullscreenActive ? wakeHud : undefined}
+        onDoubleClick={(e) => {
+          if (effectiveSourceType !== 'video') {
+            e.preventDefault();
+            toggleFullscreen();
+          }
+        }}
+        className={
+          isViewportFullscreen
+            ? 'fixed inset-0 z-50 h-screen w-screen bg-black'
+            : isNativeFullscreen
+            ? 'relative h-full w-full bg-black'
+            : 'relative w-full bg-black'
+        }
+      >
+        {/* Edge Reveal Sensor & Floating Auto-Hiding Fullscreen HUD */}
+        {isFullscreenActive && (
+          <>
+            <div
+              onMouseEnter={wakeHud}
+              onMouseMove={wakeHud}
+              className="absolute inset-x-0 top-0 z-40 h-6"
+            />
+            <div
+              onMouseEnter={wakeHud}
+              className={`absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-3 bg-gradient-to-b from-black/90 via-black/55 to-transparent px-5 py-3 transition-opacity duration-300 ${
+                hudVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+              }`}
+            >
+              <div className="flex min-w-0 items-center gap-2.5 text-xs text-zinc-200">
+                <span className="truncate font-bold text-white">{title}</span>
+                {episodeBadge && (
+                  <span className="shrink-0 text-zinc-400">· {episodeBadge}</span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {hasPrevEpisode && onPrevEpisode && (
+                  <button
+                    type="button"
+                    onClick={onPrevEpisode}
+                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-black/80 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-sm hover:border-white"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                    <span>{t(lang, 'السابقة', 'Previous')}</span>
+                  </button>
+                )}
+                {hasNextEpisode && onNextEpisode && (
+                  <button
+                    type="button"
+                    onClick={onNextEpisode}
+                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-black/80 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-sm hover:border-white"
+                  >
+                    <span>{t(lang, 'التالية', 'Next')}</span>
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                  </button>
+                )}
+                {cues.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setSubEnabled((v) => !v)}
+                      className={`rounded-lg border px-3 py-1.5 text-xs font-medium backdrop-blur-sm transition ${
+                        subEnabled
+                          ? 'border-white bg-white text-black'
+                          : 'border-zinc-700 bg-black/80 text-zinc-200 hover:border-white'
+                      }`}
+                    >
+                      {t(lang, 'الترجمة', 'Subtitles')}
+                    </button>
+                    {onResyncSubtitles && !isArabicOrigin && (
+                      <button
+                        type="button"
+                        disabled={isResyncingSubtitles}
+                        onClick={handleAutoResyncClick}
+                        className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-black/80 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-sm transition hover:border-white disabled:opacity-50"
+                        title={t(lang, 'ضبط مزامنة الترجمة تلقائياً', 'Auto-sync subtitle timing')}
+                      >
+                        {isResyncingSubtitles ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Wand2 className="h-3.5 w-3.5" />
+                        )}
+                        <span>{t(lang, 'ضبط المزامنة', 'Auto Sync')}</span>
+                      </button>
+                    )}
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={toggleFullscreen}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[color:var(--nyxo-accent)] px-3 py-1.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] hover:bg-[color:var(--nyxo-accent-hover)]"
+                >
+                  <Minimize2 className="h-3.5 w-3.5" />
+                  <span>{t(lang, 'تصغير', 'Exit Fullscreen')}</span>
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+
+        {/* Full-Bleed Video Viewport */}
+        <div
+          ref={viewportBoxRef}
+          className={`relative w-full bg-black ${
+            isFullscreenActive ? 'h-full' : 'aspect-video'
+          }`}
+        >
+          {effectiveSourceType === 'video' && effectiveUrl ? (
+            <>
+              <video
+                ref={videoRef}
+                controls
+                playsInline
+                controlsList="nofullscreen"
+                crossOrigin="anonymous"
+                onLoadedMetadata={recomputeVideoFrameBounds}
+                onDoubleClick={(e) => {
+                  e.preventDefault();
+                  toggleFullscreen();
+                }}
+                onError={() => {
+                  if (hlsRef.current) return;
+                  const switched = onFailoverRef.current?.(effectiveUrl);
+                  if (switched) {
+                    showOsd(t(lang, 'تعذر هذا السيرفر — جاري التبديل لمصدر بديل...', 'Server failed — switching to backup stream...'));
+                  } else if (!videoError) {
+                    setVideoError(t(lang, 'تعذر تشغيل هذا البث مباشرة.', 'Direct playback failed for this stream.'));
+                  }
+                }}
+                className="h-full w-full bg-black object-contain"
+                onPlay={() => {
+                  setIsPlaying(true);
+                  setAutoNextCountdown(null);
+                }}
+                onPause={() => {
+                  setIsPlaying(false);
+                  if (videoRef.current) {
+                    onProgressRef.current?.(
+                      videoRef.current.currentTime,
+                      videoRef.current.duration || 0
+                    );
+                  }
+                }}
+                onEnded={() => {
+                  setIsPlaying(false);
+                  if (videoRef.current) {
+                    onProgressRef.current?.(
+                      videoRef.current.duration || videoRef.current.currentTime,
+                      videoRef.current.duration || 0
+                    );
+                  }
+                  if (hasNextEpisode && onNextEpisode) {
+                    setAutoNextCountdown(5);
+                  }
+                }}
+                onTimeUpdate={() => {
+                  const v = videoRef.current;
+                  if (!v) return;
+                  const now = Date.now();
+                  if (now - lastProgressSaveRef.current > 5000) {
+                    lastProgressSaveRef.current = now;
+                    onProgressRef.current?.(v.currentTime, v.duration || 0);
+                  }
+                }}
+              />
+
+              {videoError && (
+                <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-black/90 p-6 text-center">
+                  <AlertCircle className="h-8 w-8 text-white" />
+                  <p className="max-w-md text-xs text-zinc-200">{videoError}</p>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    {onSearchSources && (
+                      <button
+                        type="button"
+                        onClick={onSearchSources}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-white px-4 py-2 text-xs font-bold text-black hover:bg-zinc-200"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        <span>{t(lang, 'إعادة البحث عن بث شغال', 'Re-search Working Stream')}</span>
+                      </button>
+                    )}
+                    <a
+                      href={effectiveUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 px-4 py-2 text-xs text-zinc-200 hover:border-white"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      <span>{t(lang, 'فتح الرابط', 'Open Link')}</span>
+                    </a>
+                  </div>
+                </div>
+              )}
+            </>
+          ) : effectiveUrl ? (
+            <iframe
+              ref={iframeRef}
+              src={effectiveUrl}
+              onLoad={handleIframeLoad}
+              title={title}
+              allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
+              allowFullScreen
+              referrerPolicy="no-referrer"
+              className="h-full w-full border-0"
+            />
+          ) : (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-4 bg-black p-6 text-center">
+              {isSearchingSources ? (
+                <>
+                  <Loader2 className="h-9 w-9 animate-spin text-white" />
+                  <p className="text-sm font-semibold text-zinc-200">
+                    {t(lang, 'جاري جلب وفحص أفضل بث متاح...', 'Fetching and verifying best stream...')}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <div className="flex h-14 w-14 items-center justify-center rounded-full border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] text-[color:var(--nyxo-accent)]">
+                    <Play className="h-6 w-6 fill-current" />
+                  </div>
+                  <div className="max-w-md space-y-1.5">
+                    <p className="text-base font-bold text-[color:var(--nyxo-text)]">
+                      {isArabicOrigin
+                        ? t(lang, 'هذا العمل غير متاح للبث التلقائي حالياً', 'Auto-streaming unavailable for this title right now')
+                        : t(lang, 'لم يتم العثور على بث شغال حالياً', 'No working stream found right now')}
+                    </p>
+                    <p className="text-xs leading-relaxed text-[color:var(--nyxo-text-muted)]">
+                      {sourceFetchError
+                        ? sourceFetchError
+                        : isArabicOrigin
+                        ? t(lang, 'جرّب إعادة البحث التلقائي أو إلصاق رابط مشاهدة مباشر.', 'Try re-searching or paste a direct stream URL.')
+                        : t(lang, 'اضغط إعادة الفحص لاختبار روابط البث المباشر المتاحة لهذه الحلقة.', 'Press Re-scan to test available stream servers for this episode.')}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-center gap-3">
+                    {onSearchSources && (
+                      <button
+                        type="button"
+                        onClick={onSearchSources}
+                        className="inline-flex min-h-[40px] items-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-5 py-2.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)]"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        <span>{t(lang, 'إعادة البحث التلقائي', 'Re-scan Automatically')}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setShowManualLinkBox((v) => !v)}
+                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] px-4 py-2.5 text-xs text-[color:var(--nyxo-text-muted)] transition hover:text-[color:var(--nyxo-text)]"
+                    >
+                      <Link2 className="h-3.5 w-3.5" />
+                      <span>{t(lang, 'إدخال رابط مخصص', 'Custom Link')}</span>
+                    </button>
+                  </div>
+
+                  {showManualLinkBox && (
+                    <form
+                      onSubmit={handleSubmitManualLink}
+                      className="mt-2 flex w-full max-w-md gap-2"
+                    >
+                      <input
+                        type="url"
+                        dir="ltr"
+                        value={manualUrlInput}
+                        onChange={(e) => setManualUrlInput(e.target.value)}
+                        placeholder="https://..."
+                        className="flex-1 rounded-[8px] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-3 py-2 text-xs text-[color:var(--nyxo-text)] placeholder:text-[color:var(--nyxo-text-subtle)] focus:border-[color:var(--nyxo-border-strong)] focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        className="rounded-[8px] bg-[color:var(--nyxo-accent)] px-4 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] hover:bg-[color:var(--nyxo-accent-hover)]"
+                      >
+                        {t(lang, 'تشغيل', 'Play')}
+                      </button>
+                    </form>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* Pre-Playback Arabic Subtitle Confirmation Prompt */}
+          {showPrePlaySubPrompt && (
+            <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
+              <div className="w-full max-w-md space-y-4 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-6 text-center shadow-2xl">
+                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)] text-[color:var(--nyxo-accent)]">
+                  <Subtitles className="h-6 w-6" />
+                </div>
+                <div className="space-y-1.5">
+                  <h3 className="text-base font-bold text-[color:var(--nyxo-text)]">
+                    {t(lang, 'هل تريد تشغيل الترجمة العربية؟', 'Enable subtitles automatically?')}
+                  </h3>
+                  <p className="text-xs leading-relaxed text-[color:var(--nyxo-text-muted)]">
+                    {subLoading
+                      ? t(lang, 'جاري فحص ومطابقة أدق ملف ترجمة لهذه الحلقة...', 'Checking best matching subtitle file for this episode...')
+                      : cues.length > 0
+                      ? t(lang, 'تم تجهيز الترجمة الموثّقة — سيتم تشغيلها ومزامنتها تلقائياً مع الفيديو.', 'Verified subtitles ready — will play and sync automatically.')
+                      : t(lang, 'سيفعّل NYXO الترجمة ومزامنتها تلقائياً مع الفيديو فور توفرها.', 'NYXO will enable and sync subtitles automatically once available.')}
+                  </p>
+                </div>
+                <div className="flex flex-col gap-2 sm:flex-row sm:justify-center">
+                  <button
+                    type="button"
+                    onClick={() => handleAnswerSubtitlePrompt(true)}
+                    className="inline-flex min-h-[40px] items-center justify-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-5 py-2.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)]"
+                  >
+                    <Check className="h-4 w-4" />
+                    <span>{t(lang, 'نعم، شغّل الترجمة تلقائياً', 'Yes, enable auto subtitles')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleAnswerSubtitlePrompt(false)}
+                    className="inline-flex min-h-[40px] items-center justify-center rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-bg)] px-5 py-2.5 text-xs font-semibold text-[color:var(--nyxo-text)] transition hover:bg-[color:var(--nyxo-surface-2)]"
+                  >
+                    {t(lang, 'المشاهدة بدون ترجمة', 'Watch without subtitles')}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Silent Background Auto-Detected Drift Suggestion Banner */}
+          {detectedDriftPrompt && !isResyncingSubtitles && subPromptAnswered && (
+            <div className="absolute top-4 left-4 z-40 flex items-center gap-2 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)]/95 px-3 py-2 text-xs text-[color:var(--nyxo-text)] shadow-xl backdrop-blur-sm">
+              <Wand2 className="h-3.5 w-3.5 shrink-0 text-[color:var(--nyxo-accent)]" />
+              <span className="text-[color:var(--nyxo-text-muted)]">
+                {t(lang, 'تم اكتشاف فرق توقيت', 'Timing drift detected')} (
+                <span className="font-mono-tabular font-bold text-[color:var(--nyxo-text)]" dir="ltr">
+                  {formatOffsetLabel(detectedDriftPrompt.recommendedOffsetSec, lang)}
+                </span>
+                )
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  applySubtitleOffset(
+                    detectedDriftPrompt.recommendedOffsetSec,
+                    `${t(lang, 'تمت المزامنة:', 'Synced:')} ${formatOffsetLabel(detectedDriftPrompt.recommendedOffsetSec, lang)}`
+                  )
+                }
+                className="rounded-lg bg-[color:var(--nyxo-accent)] px-2.5 py-1 text-[11px] font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)]"
+              >
+                {t(lang, 'مزامنة تلقائية', 'Auto Sync')}
+              </button>
+              <button
+                type="button"
+                onClick={() => setDetectedDriftPrompt(null)}
+                className="rounded p-1 text-[color:var(--nyxo-text-muted)] transition hover:text-[color:var(--nyxo-text)]"
+                aria-label={t(lang, 'تجاهل', 'Dismiss')}
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Auto-Next Episode 5-Second Countdown Overlay */}
+          {autoNextCountdown !== null && hasNextEpisode && onNextEpisode && (
+            <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm">
+              <div className="w-full max-w-sm space-y-4 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-6 text-center shadow-2xl">
+                <p className="text-sm font-bold text-[color:var(--nyxo-text)]">
+                  {t(lang, 'تشغيل الحلقة التالية خلال', 'Next episode in')}{' '}
+                  <span className="font-mono-tabular text-base text-[color:var(--nyxo-accent)]">
+                    {autoNextCountdown}
+                  </span>{' '}
+                  {t(lang, 'ثوانٍ', 'sec')}
+                </p>
+                <div className="flex items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAutoNextCountdown(null);
+                      onNextEpisode();
+                    }}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-5 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)]"
+                  >
+                    <Play className="h-3.5 w-3.5 fill-current" />
+                    <span>{t(lang, 'تشغيل الآن', 'Play Now')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAutoNextCountdown(null)}
+                    className="min-h-[38px] rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-bg)] px-4 py-2 text-xs font-semibold text-[color:var(--nyxo-text-muted)] transition hover:text-[color:var(--nyxo-text)]"
+                  >
+                    {t(lang, 'إلغاء', 'Cancel')}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Keyboard Shortcut OSD Indicator */}
+          {osdText && (
+            <div className="pointer-events-none absolute top-4 left-1/2 z-40 -translate-x-1/2 rounded-lg border border-zinc-700 bg-black/85 px-3.5 py-1.5 text-xs font-bold text-white shadow-lg backdrop-blur-sm">
+              {osdText}
+            </div>
+          )}
+
+          {/* In-Frame Auto-Synced Subtitles Layer (Isolated memoized component; zero player re-renders) */}
+          {subPromptAnswered && (
+            <AutoSubtitleLayer
+              videoRef={videoRef}
+              sourceType={effectiveSourceType}
+              cues={cues}
+              subEnabled={subEnabled}
+              subLoading={subLoading}
+              subSizeClass={subSizeClass}
+              frameBounds={frameBounds}
+              embedTime={embedPlaybackTime}
+              offsetSec={subtitleOffsetSec}
+              lang={lang}
+            />
+          )}
+        </div>
+      </div>
+
+      {/* Clean Minimal Control Strip */}
+      <div className="relative flex flex-wrap items-center justify-between gap-3 border-t border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-4 py-3.5">
+        {/* Active Stream Info / Clean Auto-Backup Switcher */}
+        <div className="flex flex-wrap items-center gap-2">
+          {webSources.length > 0 ? (
+            <>
+              <span className="text-xs font-medium text-[color:var(--nyxo-text-muted)]">
+                {t(lang, 'جودة البث:', 'Stream Quality:')}
+              </span>
+              {webSources.map((src, idx) => {
+                const isCurrent = src.url === effectiveUrl;
+                return (
+                  <button
+                    key={`${src.url}_${idx}`}
+                    type="button"
+                    onClick={() => onChangeSource(src.url, src.sourceType)}
+                    className={`min-h-[36px] rounded-[var(--nyxo-radius-control)] px-3.5 py-1.5 text-xs font-semibold transition whitespace-nowrap ${
+                      isCurrent
+                        ? 'bg-[color:var(--nyxo-text)] text-[color:var(--nyxo-bg)]'
+                        : 'border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] text-[color:var(--nyxo-text-muted)] hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)]'
+                    }`}
+                  >
+                    {src.title}
+                  </button>
+                );
+              })}
+            </>
+          ) : (
+            <span className="text-xs text-[color:var(--nyxo-text-muted)]">
+              {isSearchingSources
+                ? t(lang, 'جاري فحص أفضل بث مباشر...', 'Checking best stream...')
+                : episodeBadge || title}
+            </span>
+          )}
+        </div>
+
+        {/* Speed, Popular Subtitle Picker (with Offset & Auto-Sync) & Fullscreen */}
+        <div className="flex flex-wrap items-center gap-2">
+          {effectiveSourceType === 'video' && effectiveUrl && (
+            <select
+              aria-label={t(lang, 'سرعة التشغيل', 'Playback Speed')}
+              value={playbackRate}
+              onChange={(e) => {
+                const nextRate = parseFloat(e.target.value) || 1;
+                setPlaybackRate(nextRate);
+                showOsd(`${t(lang, 'السرعة', 'Speed')} ${nextRate}x`);
+              }}
+              dir="ltr"
+              className="min-h-[36px] rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] px-2.5 py-1.5 font-mono-tabular text-xs font-semibold text-[color:var(--nyxo-text)] transition hover:border-[color:var(--nyxo-border-strong)] focus:outline-none"
+              title={t(lang, 'سرعة التشغيل', 'Playback Speed')}
+            >
+              {PLAYBACK_RATES.map((rate) => (
+                <option key={rate} value={rate}>
+                  {rate}x
+                </option>
+              ))}
+            </select>
+          )}
+
+          {(!isArabicOrigin || availableSubtitles.length > 0 || cues.length > 0) && (
+            <div ref={subMenuContainerRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setShowSubMenu((v) => !v)}
+                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border px-3.5 py-1.5 text-xs font-semibold transition whitespace-nowrap ${
+                  subEnabled && cues.length > 0
+                    ? 'border-[color:var(--nyxo-accent)] bg-[color:var(--nyxo-surface-2)] text-[color:var(--nyxo-text)]'
+                    : 'border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] text-[color:var(--nyxo-text-muted)] hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)]'
+                }`}
+              >
+                <Subtitles className="h-3.5 w-3.5" />
+                <span>{t(lang, 'الترجمة', 'Subtitles')}</span>
+                {availableSubtitles.length > 1 && (
+                  <span className="font-mono-tabular text-[10px] text-[color:var(--nyxo-text-muted)]">
+                    ({availableSubtitles.length})
+                  </span>
+                )}
+                {Math.abs(subtitleOffsetSec) >= 0.05 && (
+                  <span className="font-mono-tabular text-[10px] text-[color:var(--nyxo-accent)]" dir="ltr">
+                    {formatOffsetLabel(subtitleOffsetSec, lang)}
+                  </span>
+                )}
+              </button>
+
+              {showSubMenu && (
+                <div className="absolute bottom-full left-0 z-40 mb-2 w-[340px] max-w-[92vw] space-y-3 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)]/95 p-4 shadow-2xl backdrop-blur-xl sm:w-[390px]">
+                  <div className="flex items-center justify-between gap-2 border-b border-zinc-800 pb-2.5">
+                    <div className="space-y-0.5">
+                      <span className="block text-xs font-bold text-white">
+                        {t(lang, 'الترجمات المتاحة والمزامنة', 'Subtitles & Sync')}
+                      </span>
+                      <span className="block text-[10px] text-zinc-400">
+                        {t(lang, 'اختر من أشهر الترجمات أو اضبط التوقيت', 'Choose top tracks or fine-tune offset')}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSubPromptAnswered(true);
+                        setSubEnabled((v) => !v);
+                      }}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
+                        subEnabled
+                          ? 'bg-white text-black'
+                          : 'border border-zinc-700 bg-black text-zinc-300 hover:border-white'
+                      }`}
+                    >
+                      {subEnabled ? t(lang, 'مفعّلة', 'On') : t(lang, 'تفعيل', 'Enable')}
+                    </button>
+                  </div>
+
+                  {onChangeSubLang && !isArabicOrigin && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-zinc-400">{t(lang, 'اللغة:', 'Language:')}</span>
+                      <div className="flex flex-wrap gap-1">
+                        {(
+                          [
+                            { id: 'ar', label: t(lang, 'العربية', 'AR') },
+                            { id: 'en', label: 'EN' },
+                            { id: 'fr', label: 'FR' },
+                            { id: 'es', label: 'ES' },
+                            { id: 'tr', label: 'TR' },
+                          ] as const
+                        ).map((lng) => (
+                          <button
+                            key={lng.id}
+                            type="button"
+                            onClick={() => onChangeSubLang(lng.id)}
+                            className={`rounded-lg px-2 py-0.5 text-[11px] font-semibold transition ${
+                              preferredSubLang === lng.id
+                                ? 'bg-white text-black'
+                                : 'border border-zinc-800 bg-black text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            {lng.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {availableSubtitles.length > 0 ? (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-semibold text-zinc-300">
+                          {t(lang, 'أشهر الترجمات المتاحة', 'Available Subtitles')} ({availableSubtitles.length})
+                        </span>
+                        {subLoading && (
+                          <span className="inline-flex items-center gap-1 text-[10px] text-zinc-400">
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                            <span>{t(lang, 'جاري التحميل...', 'Loading...')}</span>
+                          </span>
+                        )}
+                      </div>
+                      {subTrackError && (
+                        <div className="flex items-start gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900/90 px-2.5 py-1.5 text-[11px] text-zinc-200">
+                          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-300" />
+                          <span className="leading-snug">{subTrackError}</span>
+                        </div>
+                      )}
+                      <div className="max-h-52 space-y-1.5 overflow-y-auto pl-1">
+                        {availableSubtitles.map((sub, idx) => {
+                          const isSelected = sub.vttUrl === effectiveSubUrl;
+                          const isThisLoading = isSelected && subLoading;
+                          const dlLabel = formatDownloadsCount(sub.downloads, lang);
+                          const metaParts = [
+                            sub.isNaturalAlt
+                              ? t(lang, 'بديل غير حرفي', 'Natural alt')
+                              : sub.isPopular && idx === 0
+                              ? t(lang, 'الأشهر', 'Top Pick')
+                              : sub.isPopular
+                              ? t(lang, 'ترجمة مشهورة', 'Popular')
+                              : null,
+                            dlLabel || null,
+                            sub.author ? sub.author : null,
+                            sub.sourceName || null,
+                            sub.cueCount ? `${sub.cueCount} ${t(lang, 'سطر', 'lines')}` : null,
+                            sub.syncStatus || null,
+                          ].filter(Boolean);
+
+                          return (
+                            <button
+                              key={sub.id}
+                              type="button"
+                              disabled={subLoading && isSelected}
+                              onClick={() => {
+                                setSubTrackError('');
+                                setSelectedRemoteSubUrl(sub.vttUrl);
+                                setSubEnabled(true);
+                                setSubPromptAnswered(true);
+                                manualOffsetTouchedRef.current = false;
+                                setSubtitleOffsetSec(0);
+                                if (!sub.isNaturalAlt) {
+                                  onChangeSource(effectiveUrl, effectiveSourceType, sub.vttUrl);
+                                }
+                                showOsd(
+                                  sub.isNaturalAlt
+                                    ? t(lang, 'جاري تجهيز الترجمة الطبيعية بالسياق...', 'Preparing context-aware subtitle...')
+                                    : `${t(lang, 'تم اختيار ترجمة', 'Selected subtitle')} ${sub.author || sub.sourceName || `#${idx + 1}`}`
+                                );
+                              }}
+                              className={`flex w-full items-start justify-between gap-2.5 rounded-xl border px-3 py-2 text-start transition ${
+                                isSelected
+                                  ? 'border-white bg-zinc-900 text-white'
+                                  : 'border-zinc-800/90 bg-black/80 text-zinc-300 hover:border-zinc-600 hover:text-white'
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                <p className="truncate text-xs font-semibold" dir="auto">
+                                  {sub.releaseName || `${sub.label} #${idx + 1}`}
+                                </p>
+                                {metaParts.length > 0 && (
+                                  <p className="truncate text-[10px] text-zinc-400">
+                                    {metaParts.join(' · ')}
+                                  </p>
+                                )}
+                              </div>
+                              {isThisLoading ? (
+                                <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-white" />
+                              ) : isSelected ? (
+                                <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-white" />
+                              ) : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-zinc-500">
+                      {subLoading
+                        ? t(lang, 'جاري تحميل أشهر ملفات الترجمة...', 'Loading top subtitle tracks...')
+                        : t(lang, 'لا توجد ملفات ترجمة خارجية متاحة لهذه الحلقة حالياً.', 'No external subtitles available for this episode.')}
+                    </p>
+                  )}
+
+                  {cues.length > 0 && (
+                    <>
+                      {/* Precise Manual Subtitle Timing (Offset) */}
+                      <div className="space-y-2 border-t border-zinc-800 pt-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold text-zinc-300">
+                            {t(lang, 'ضبط التوقيت الدقيق (Offset):', 'Fine Timing Offset:')}
+                          </span>
+                          <span
+                            dir="ltr"
+                            className="rounded-md border border-zinc-800 bg-black px-2 py-0.5 font-mono-tabular text-[11px] font-bold text-white"
+                          >
+                            {formatOffsetLabel(subtitleOffsetSec, lang)}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-7 gap-1" dir="ltr">
+                          {([-5, -0.5, -0.1] as const).map((delta) => (
+                            <button
+                              key={delta}
+                              type="button"
+                              onClick={() =>
+                                applySubtitleOffset(subtitleOffsetSec + delta)
+                              }
+                              className="rounded-md border border-zinc-800 bg-black py-1 font-mono-tabular text-[10px] font-semibold text-zinc-300 transition hover:border-white hover:text-white"
+                            >
+                              {delta}s
+                            </button>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() => applySubtitleOffset(0, t(lang, 'تم تصفير توقيت الترجمة', 'Subtitle offset reset'))}
+                            className="inline-flex items-center justify-center rounded-md border border-zinc-700 bg-zinc-900 py-1 text-[10px] font-bold text-white transition hover:border-white"
+                            title={t(lang, 'تصفير التوقيت', 'Reset timing')}
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                          </button>
+                          {([0.1, 0.5, 5] as const).map((delta) => (
+                            <button
+                              key={delta}
+                              type="button"
+                              onClick={() =>
+                                applySubtitleOffset(subtitleOffsetSec + delta)
+                              }
+                              className="rounded-md border border-zinc-800 bg-black py-1 font-mono-tabular text-[10px] font-semibold text-zinc-300 transition hover:border-white hover:text-white"
+                            >
+                              +{delta}s
+                            </button>
+                          ))}
+                        </div>
+                        <p className="text-[10px] text-zinc-500">
+                          {t(lang, 'استخدم', 'Use')} <span className="font-mono-tabular text-zinc-300">[</span> {t(lang, 'و', '&')}{' '}
+                          <span className="font-mono-tabular text-zinc-300">]</span> {t(lang, 'لتعديل التوقيت السريع أثناء المشاهدة', 'to nudge subtitle timing during playback')}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-1.5 border-t border-zinc-800 pt-2.5">
+                        <span className="text-[11px] text-zinc-400">{t(lang, 'حجم الخط:', 'Font Size:')}</span>
+                        <div className="flex gap-1">
+                          {(['sm', 'md', 'lg'] as const).map((sz) => (
+                            <button
+                              key={sz}
+                              type="button"
+                              onClick={() => setSubSize(sz)}
+                              className={`rounded-md px-2.5 py-0.5 text-[11px] ${
+                                subSize === sz
+                                  ? 'bg-white font-bold text-black'
+                                  : 'border border-zinc-800 bg-black text-zinc-400 hover:text-white'
+                              }`}
+                            >
+                              {sz === 'sm' ? t(lang, 'صغير', 'Small') : sz === 'md' ? t(lang, 'متوسط', 'Medium') : t(lang, 'كبير', 'Large')}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {onResyncSubtitles && !isArabicOrigin && (
+                    <button
+                      type="button"
+                      disabled={isResyncingSubtitles}
+                      onClick={handleAutoResyncClick}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-bg)] px-3 py-2 text-xs font-bold text-[color:var(--nyxo-text)] transition hover:border-[color:var(--nyxo-accent)] disabled:opacity-50"
+                    >
+                      {isResyncingSubtitles ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Wand2 className="h-3.5 w-3.5 text-[color:var(--nyxo-accent)]" />
+                      )}
+                      <span>
+                        {isResyncingSubtitles
+                          ? t(lang, 'جاري تحليل الصوت والمزامنة...', 'Analyzing audio & syncing...')
+                          : t(lang, 'مزامنة تلقائية بالصوت', 'Auto-Sync by Audio')}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {onResyncSubtitles && !isArabicOrigin && (availableSubtitles.length > 0 || cues.length > 0) && (
+            <button
+              type="button"
+              disabled={isResyncingSubtitles}
+              onClick={handleAutoResyncClick}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] px-3 py-1.5 text-xs font-semibold text-[color:var(--nyxo-text-muted)] transition hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] disabled:opacity-50 whitespace-nowrap"
+              title={t(lang, 'تحليل الصوت والترجمة ومزامنتهما تلقائياً', 'Analyze audio and auto-sync subtitles')}
+            >
+              {isResyncingSubtitles ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Wand2 className="h-3.5 w-3.5 text-[color:var(--nyxo-accent)]" />
+              )}
+              <span>{isResyncingSubtitles ? t(lang, 'جاري التحليل...', 'Analyzing...') : t(lang, 'مزامنة تلقائية', 'Auto Sync')}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={toggleFullscreen}
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-4 py-1.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] whitespace-nowrap"
+            title={t(lang, 'ملء الشاشة (F)', 'Fullscreen (F)')}
+          >
+            <Maximize2 className="h-3.5 w-3.5" />
+            <span>{t(lang, 'ملء الشاشة', 'Fullscreen')}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

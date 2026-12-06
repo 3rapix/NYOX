@@ -1,0 +1,1316 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import {
+  Film,
+  Globe,
+  Info,
+  LogOut,
+  Play,
+  Plus,
+  Search,
+  ShieldCheck,
+  Star,
+  Trash2,
+  Tv,
+  X,
+} from 'lucide-react';
+import {
+  apiFetch,
+  clearApiSessionToken,
+  getDeviceLabel,
+  getOrCreateDeviceId,
+  setApiSessionToken,
+} from './lib/apiClient';
+import {
+  appendRemainingSeasonsToLibrary,
+  auth,
+  deleteLibraryMedia,
+  fetchMediaSeasons,
+  saveDiscoveredMediaToLibrary,
+  signOutUser,
+  subscribeUserLibrary,
+  syncUpdatedSeasonsToLibrary,
+  updateEpisodeSourceInFirestore,
+  updateWatchProgress,
+  upsertUserProfile,
+} from './lib/firebase';
+import {
+  formatPlaybackTime,
+  normalizeVideoSource,
+} from './lib/formatTime';
+import {
+  applyDocumentDirection,
+  getSavedLang,
+  mediaTypeLabelTranslated,
+  setSavedLang,
+  t,
+  type AppLang,
+} from './lib/i18n';
+import type {
+  DiscoveredMediaPayload,
+  EpisodeItem,
+  LibraryMedia,
+  MediaType,
+  SeasonData,
+  SourceType,
+} from './types/media';
+import { AddContentModal } from './components/AddContentModal';
+import { AdminPanel } from './components/AdminPanel';
+import { ImportBridgeModal } from './components/ImportBridgeModal';
+import { LoginScreen, type AuthTabMode } from './components/LoginScreen';
+import { MediaPoster } from './components/MediaPoster';
+import { ShowDetailView } from './components/ShowDetailView';
+import { WatchView } from './components/WatchView';
+import { WelcomeScreen } from './components/WelcomeScreen';
+
+type ActiveSection = 'library' | 'continue';
+type FilterType = 'all' | MediaType;
+
+interface WatchTarget {
+  mediaId: string;
+  seasonNumber: number;
+  episodeNumber: number;
+}
+
+interface ContextMenuState {
+  x: number;
+  y: number;
+  item: LibraryMedia;
+}
+
+interface VerifiedSession {
+  uid: string;
+  role: 'user' | 'admin';
+  username: string;
+}
+
+const WELCOME_SEEN_KEY = 'nyxo_welcome_seen';
+
+function getInitialWelcomeSeen(): boolean {
+  try {
+    return window.localStorage.getItem(WELCOME_SEEN_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export default function App() {
+  const [lang, setLang] = useState<AppLang>(() => getSavedLang());
+  const [welcomeSeen, setWelcomeSeen] = useState<boolean>(() => getInitialWelcomeSeen());
+
+  const [user, setUser] = useState<User | null>(null);
+  const [verifiedSession, setVerifiedSession] = useState<VerifiedSession | null>(null);
+  const verifiedSessionRef = useRef<VerifiedSession | null>(null);
+  verifiedSessionRef.current = verifiedSession;
+
+  const [authReady, setAuthReady] = useState(false);
+  const [authInitialMode, setAuthInitialMode] = useState<AuthTabMode>('signup');
+  const [authNotice, setAuthNotice] = useState('');
+
+  const [showAdminPanel, setShowAdminPanel] = useState(false);
+  const [pendingOtpCount, setPendingOtpCount] = useState(0);
+
+  const [library, setLibrary] = useState<LibraryMedia[]>([]);
+  const [loadingLibrary, setLoadingLibrary] = useState(true);
+
+  const [activeSection, setActiveSection] = useState<ActiveSection>('library');
+  const [filterType, setFilterType] = useState<FilterType>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+
+  const [selectedMediaId, setSelectedMediaId] = useState<string | null>(null);
+  const [watchingTarget, setWatchingTarget] = useState<WatchTarget | null>(null);
+  const [selectedSeasons, setSelectedSeasons] = useState<SeasonData[]>([]);
+  const [isLoadingSeasons, setIsLoadingSeasons] = useState(false);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [pendingImport, setPendingImport] = useState<{ url: string; title: string } | null>(null);
+
+  // Keep <html lang dir> synchronized
+  useEffect(() => {
+    applyDocumentDirection(lang);
+  }, [lang]);
+
+  const handleChangeLang = useCallback((nextLang: AppLang) => {
+    setLang(nextLang);
+    setSavedLang(nextLang);
+  }, []);
+
+  const handleCompleteWelcome = useCallback(() => {
+    try {
+      window.localStorage.setItem(WELCOME_SEEN_KEY, '1');
+    } catch {
+      // ignore storage quota errors
+    }
+    setWelcomeSeen(true);
+  }, []);
+
+  const handleReopenWelcome = useCallback(() => {
+    try {
+      window.localStorage.removeItem(WELCOME_SEEN_KEY);
+    } catch {
+      // ignore
+    }
+    setWelcomeSeen(false);
+  }, []);
+
+  // Auth listener + Strict Server Session / Device Verification Handshake
+  useEffect(() => {
+    let initialCheckDone = false;
+
+    const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
+      setUser(firebaseUser);
+
+      if (!firebaseUser) {
+        clearApiSessionToken();
+        setVerifiedSession(null);
+        setShowAdminPanel(false);
+        setPendingOtpCount(0);
+        setAuthReady(true);
+        initialCheckDone = true;
+        return;
+      }
+
+      // If LoginScreen already authenticated this exact user session, keep it intact
+      if (verifiedSessionRef.current && verifiedSessionRef.current.uid === firebaseUser.uid) {
+        setAuthReady(true);
+        initialCheckDone = true;
+        return;
+      }
+
+      // If initial check already finished and we are unverified inside LoginScreen,
+      // don't interfere with active OTP / Admin PIN steps.
+      if (initialCheckDone && !verifiedSessionRef.current) {
+        return;
+      }
+
+      initialCheckDone = true;
+
+      try {
+        const idToken = await firebaseUser.getIdToken();
+        const res = await apiFetch('/api/auth/session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            idToken,
+            deviceId: getOrCreateDeviceId(),
+            deviceLabel: getDeviceLabel(),
+          }),
+        });
+        const data = await res.json().catch(() => null);
+
+        if (res.ok && data?.authenticated && typeof data.sessionToken === 'string') {
+          setApiSessionToken(data.sessionToken);
+          const resolvedRole: 'user' | 'admin' = data.role === 'admin' ? 'admin' : 'user';
+          const resolvedUsername =
+            data.user?.username ||
+            firebaseUser.displayName ||
+            (resolvedRole === 'admin' ? 'ADMIN' : 'User');
+          setVerifiedSession({
+            uid: firebaseUser.uid,
+            role: resolvedRole,
+            username: resolvedUsername,
+          });
+          setAuthNotice('');
+          upsertUserProfile(firebaseUser, '', '', resolvedRole === 'admin').catch(() => {});
+          setAuthReady(true);
+          return;
+        }
+
+        clearApiSessionToken();
+        setVerifiedSession(null);
+
+        if (data?.banned) {
+          setAuthNotice(
+            t(
+              lang,
+              'هذا الحساب موقوف من قِبل الإدارة.',
+              'This account has been suspended by the Admin.'
+            )
+          );
+          await signOutUser().catch(() => {});
+          setAuthReady(true);
+          return;
+        }
+
+        if (data?.requiresAdminPin) {
+          setAuthInitialMode('admin');
+          setAuthNotice('');
+        } else {
+          setAuthInitialMode('returning');
+          setAuthNotice('');
+        }
+      } catch {
+        clearApiSessionToken();
+        setVerifiedSession(null);
+      } finally {
+        setAuthReady(true);
+      }
+    });
+
+    return () => unsub();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleAuthenticated = useCallback(
+    (payload: { user: User; role: 'user' | 'admin'; sessionToken: string }) => {
+      setApiSessionToken(payload.sessionToken);
+      setUser(payload.user);
+      setVerifiedSession({
+        uid: payload.user.uid,
+        role: payload.role,
+        username: payload.user.displayName || (payload.role === 'admin' ? 'ADMIN' : 'User'),
+      });
+      setAuthNotice('');
+      setAuthReady(true);
+    },
+    []
+  );
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore logout network failure
+    }
+    clearApiSessionToken();
+    setVerifiedSession(null);
+    setShowAdminPanel(false);
+    setPendingOtpCount(0);
+    setSelectedMediaId(null);
+    setWatchingTarget(null);
+    await signOutUser().catch(() => {});
+  }, []);
+
+  const isVerifiedAdmin = verifiedSession?.role === 'admin';
+  const displayUsername =
+    verifiedSession?.username ||
+    user?.displayName ||
+    (isVerifiedAdmin ? 'ADMIN' : t(lang, 'حسابي', 'Account'));
+
+  // Poll pending OTP count silently for Admin header badge
+  useEffect(() => {
+    if (!isVerifiedAdmin || !verifiedSession) return;
+    let active = true;
+
+    const refreshOtpBadge = async () => {
+      try {
+        const res = await apiFetch('/api/admin/overview');
+        if (!res.ok) return;
+        const data = await res.json().catch(() => null);
+        if (active && Array.isArray(data?.pendingOtps)) {
+          setPendingOtpCount(data.pendingOtps.length);
+        }
+      } catch {
+        // silent background check
+      }
+    };
+
+    refreshOtpBadge();
+    const timer = window.setInterval(refreshOtpBadge, 20000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [isVerifiedAdmin, verifiedSession]);
+
+  // Close right-click context menu on outside click, scroll, or Escape
+  useEffect(() => {
+    if (!contextMenu) return;
+    const closeMenu = () => setContextMenu(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setContextMenu(null);
+    };
+    window.addEventListener('click', closeMenu);
+    window.addEventListener('scroll', closeMenu, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('click', closeMenu);
+      window.removeEventListener('scroll', closeMenu, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [contextMenu]);
+
+  // Subscribe to user's Firestore library (ONLY when server + device verified)
+  useEffect(() => {
+    if (!authReady || !user || !verifiedSession) {
+      setLibrary([]);
+      setLoadingLibrary(false);
+      return;
+    }
+    setLoadingLibrary(true);
+    const unsub = subscribeUserLibrary(
+      user.uid,
+      (items) => {
+        setLibrary(items);
+        setLoadingLibrary(false);
+      },
+      () => {
+        setLoadingLibrary(false);
+      }
+    );
+    return () => unsub();
+  }, [authReady, user, verifiedSession]);
+
+  // Handle ?importUrl=... sent by NYXO Companion Browser Extension
+  useEffect(() => {
+    if (!authReady || !user || !verifiedSession) return;
+    const params = new URLSearchParams(window.location.search);
+    const importUrl = params.get('importUrl');
+    const importTitle =
+      params.get('importTitle') || t(lang, 'فيديو من المتصفح', 'Video from Browser');
+    if (!importUrl) return;
+
+    const cleanUrl = new URL(window.location.href);
+    cleanUrl.searchParams.delete('importUrl');
+    cleanUrl.searchParams.delete('importTitle');
+    window.history.replaceState({}, '', cleanUrl.toString());
+
+    setPendingImport({
+      url: importUrl,
+      title: importTitle.slice(0, 120),
+    });
+  }, [authReady, user, verifiedSession, lang]);
+
+  const activeInspectMediaId = watchingTarget?.mediaId || selectedMediaId;
+
+  // Load seasons when opening a library card or watch view
+  useEffect(() => {
+    if (!user || !verifiedSession || !activeInspectMediaId) {
+      setSelectedSeasons([]);
+      return;
+    }
+    let cancelled = false;
+    setIsLoadingSeasons(true);
+    fetchMediaSeasons(user.uid, activeInspectMediaId)
+      .then((seasons) => {
+        if (!cancelled) setSelectedSeasons(seasons);
+      })
+      .catch(() => {
+        if (!cancelled) setSelectedSeasons([]);
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingSeasons(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user, verifiedSession, activeInspectMediaId]);
+
+  const selectedMedia = useMemo(
+    () => library.find((item) => item.id === activeInspectMediaId) || null,
+    [library, activeInspectMediaId]
+  );
+
+  const continueWatchingList = useMemo(
+    () => library.filter((item) => item.lastPositionSeconds > 5 || item.lastWatchedEpisode > 1),
+    [library]
+  );
+
+  const spotlightMedia = useMemo(() => {
+    if (activeSection !== 'library' || filterType !== 'all' || searchQuery.trim()) return null;
+    return continueWatchingList[0] || library[0] || null;
+  }, [activeSection, filterType, searchQuery, continueWatchingList, library]);
+
+  const sectionBaseList = activeSection === 'continue' ? continueWatchingList : library;
+
+  const typeCounts = useMemo(() => {
+    const counts: Record<FilterType, number> = {
+      all: sectionBaseList.length,
+      movie: 0,
+      series: 0,
+      anime: 0,
+      cartoon: 0,
+    };
+    for (const item of sectionBaseList) {
+      if (item.mediaType in counts) {
+        counts[item.mediaType] += 1;
+      }
+    }
+    return counts;
+  }, [sectionBaseList]);
+
+  const filteredLibrary = useMemo(() => {
+    return sectionBaseList.filter((item) => {
+      const matchesType = filterType === 'all' || item.mediaType === filterType;
+      const q = searchQuery.trim().toLowerCase();
+      const matchesQuery =
+        !q ||
+        item.title.toLowerCase().includes(q) ||
+        (item.originalTitle || '').toLowerCase().includes(q);
+      return matchesType && matchesQuery;
+    });
+  }, [sectionBaseList, filterType, searchQuery]);
+
+  const handleConfirmAddMedia = async (discovered: DiscoveredMediaPayload) => {
+    if (!user) return;
+    const newId = await saveDiscoveredMediaToLibrary(user.uid, discovered);
+    setShowAdminPanel(false);
+    setActiveSection('library');
+    setWatchingTarget(null);
+    setSelectedMediaId(newId);
+  };
+
+  const handleFetchRemainingSeasons = async (
+    media: LibraryMedia,
+    loadedSeasons: SeasonData[]
+  ) => {
+    if (!user) return;
+    const existingNums = loadedSeasons.map((s) => s.seasonNumber);
+    const existingEps = loadedSeasons.reduce((acc, s) => acc + s.episodes.length, 0);
+    const res = await apiFetch('/api/media/fetch-all-seasons', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: media.title,
+        mediaType: media.mediaType,
+        imdbId: media.imdbId || '',
+        tmdbId: media.tmdbId || '',
+        existingSeasonNumbers: existingNums,
+        subtitleLanguage: media.subtitleLanguage,
+      }),
+    });
+    const data = await res.json();
+    if (res.ok && Array.isArray(data.seasons) && data.seasons.length > 0) {
+      await appendRemainingSeasonsToLibrary(
+        user.uid,
+        media.id,
+        loadedSeasons.length,
+        data.seasons,
+        existingEps
+      );
+      const refreshed = await fetchMediaSeasons(user.uid, media.id);
+      setSelectedSeasons(refreshed);
+    }
+  };
+
+  const handleRefreshEpisodes = async (
+    media: LibraryMedia,
+    loadedSeasons: SeasonData[]
+  ): Promise<number> => {
+    if (!user || media.mediaType === 'movie') return 0;
+    const existingNums = loadedSeasons.map((s) => s.seasonNumber);
+    const res = await apiFetch('/api/media/fetch-all-seasons', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: media.originalTitle || media.title,
+        mediaType: media.mediaType,
+        imdbId: media.imdbId || '',
+        tmdbId: media.tmdbId || '',
+        existingSeasonNumbers: existingNums,
+        subtitleLanguage: media.subtitleLanguage,
+        includeExisting: true,
+      }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !Array.isArray(data?.seasons) || data.seasons.length === 0) {
+      return 0;
+    }
+    const candidateSeasons = media.hasMoreSeasons
+      ? (data.seasons as SeasonData[]).filter((s) => existingNums.includes(s.seasonNumber))
+      : (data.seasons as SeasonData[]);
+    const result = await syncUpdatedSeasonsToLibrary(
+      user.uid,
+      media.id,
+      loadedSeasons,
+      candidateSeasons,
+      Boolean(media.hasMoreSeasons)
+    );
+    if (result.addedEpisodesCount > 0 || result.addedSeasonsCount > 0) {
+      const refreshed = await fetchMediaSeasons(user.uid, media.id);
+      setSelectedSeasons(refreshed);
+    }
+    return result.addedEpisodesCount;
+  };
+
+  const handleSaveEpisodeSource = async (
+    mediaId: string,
+    seasonId: string,
+    episodes: EpisodeItem[]
+  ) => {
+    if (!user) return;
+    await updateEpisodeSourceInFirestore(user.uid, mediaId, seasonId, episodes);
+    setSelectedSeasons((prev) =>
+      prev.map((s) => (s.id === seasonId ? { ...s, episodes } : s))
+    );
+  };
+
+  const handleSaveProgress = async (
+    mediaId: string,
+    seasonNumber: number,
+    episodeNumber: number,
+    episodeTitle: string,
+    positionSeconds: number,
+    durationSeconds: number
+  ) => {
+    if (!user) return;
+    await updateWatchProgress(
+      user.uid,
+      mediaId,
+      seasonNumber,
+      episodeNumber,
+      episodeTitle,
+      positionSeconds,
+      durationSeconds
+    );
+  };
+
+  const handleDeleteMedia = async (mediaId: string) => {
+    if (!user) return;
+    await deleteLibraryMedia(user.uid, mediaId);
+    if (selectedMediaId === mediaId) setSelectedMediaId(null);
+    if (watchingTarget?.mediaId === mediaId) setWatchingTarget(null);
+  };
+
+  const handleAttachImportedStream = async (
+    mediaId: string,
+    seasonId: string,
+    seasonNumber: number,
+    episodeNumber: number,
+    url: string,
+    sourceType: SourceType,
+    subtitleUrl?: string
+  ) => {
+    if (!user) return;
+    const seasons = await fetchMediaSeasons(user.uid, mediaId);
+    const targetSeason =
+      seasons.find((s) => s.id === seasonId || s.seasonNumber === seasonNumber) ||
+      seasons[0];
+    if (!targetSeason) {
+      throw new Error(
+        t(lang, 'لم يتم العثور على الموسم المطلوب داخل البطاقة.', 'Requested season was not found in this title.')
+      );
+    }
+
+    let matchedEpTitle = `${t(lang, 'الحلقة', 'Episode')} ${episodeNumber}`;
+    let matchedEpDuration = 1440;
+    const updatedEpisodes = targetSeason.episodes.map((ep) => {
+      if (ep.number !== episodeNumber) return ep;
+      matchedEpTitle = ep.title;
+      matchedEpDuration = ep.durationSeconds || 1440;
+      return {
+        ...ep,
+        streamUrl: sourceType === 'video' ? url : '',
+        embedUrl: sourceType !== 'video' ? url : '',
+        sourceType,
+        subtitleUrl: subtitleUrl ?? ep.subtitleUrl,
+      };
+    });
+
+    await updateEpisodeSourceInFirestore(user.uid, mediaId, targetSeason.id, updatedEpisodes);
+    await updateWatchProgress(
+      user.uid,
+      mediaId,
+      targetSeason.seasonNumber,
+      episodeNumber,
+      matchedEpTitle,
+      0,
+      matchedEpDuration
+    );
+    setSelectedMediaId(mediaId);
+    setSelectedSeasons(
+      seasons.map((s) => (s.id === targetSeason.id ? { ...s, episodes: updatedEpisodes } : s))
+    );
+    setWatchingTarget({
+      mediaId,
+      seasonNumber: targetSeason.seasonNumber,
+      episodeNumber,
+    });
+    setShowAdminPanel(false);
+    setActiveSection('library');
+  };
+
+  const handleCreateNewCardFromImport = async (
+    url: string,
+    title: string,
+    subtitleUrl?: string
+  ) => {
+    if (!user) return;
+    const norm = normalizeVideoSource(url);
+    const cleanTitle = title.slice(0, 120);
+    const isArabicTitle = /[\u0600-\u06FF]/.test(cleanTitle);
+    const payload: DiscoveredMediaPayload = {
+      title: cleanTitle,
+      originalTitle: cleanTitle,
+      mediaType: 'movie',
+      year: new Date().getFullYear(),
+      totalEpisodes: 1,
+      totalSeasons: 1,
+      requestedSeason: 1,
+      hasMoreSeasons: false,
+      remainingSeasonsCount: 0,
+      subtitleLanguage: isArabicTitle
+        ? t(lang, 'النسخة الأصلية (عربي)', 'Original (Arabic)')
+        : t(lang, 'النسخة الأصلية', 'Original'),
+      isArabicOrigin: isArabicTitle,
+      posterUrl: '',
+      backdropUrl: '',
+      synopsis: t(
+        lang,
+        'تم التقاط رابط الفيديو عبر إضافة NYXO للمتصفح.',
+        'Captured via NYXO browser companion.'
+      ),
+      rating: 'HD',
+      genres: [t(lang, 'بث مباشر', 'Direct Stream')],
+      externalId: `ext_${Date.now()}`,
+      imdbId: '',
+      provider: isArabicTitle
+        ? t(lang, 'المحتوى العربي · NYXO', 'Arabic Content · NYXO')
+        : 'NYXO Extension',
+      seasons: [
+        {
+          id: 'season_1',
+          seasonNumber: 1,
+          title: t(lang, 'المشاهدة المباشرة', 'Direct Play'),
+          year: new Date().getFullYear(),
+          episodeCount: 1,
+          subtitleStatus: isArabicTitle
+            ? t(lang, 'النسخة الأصلية (عربي)', 'Original (Arabic)')
+            : t(lang, 'النسخة الأصلية', 'Original'),
+          episodes: [
+            {
+              number: 1,
+              title: cleanTitle,
+              durationSeconds: 3600,
+              streamUrl: norm.sourceType === 'video' ? norm.url : '',
+              embedUrl: norm.sourceType !== 'video' ? norm.url : '',
+              subtitleUrl: subtitleUrl || '',
+              sourceType: norm.sourceType,
+              airDate: String(new Date().getFullYear()),
+            },
+          ],
+        },
+      ],
+      webSources: [],
+    };
+    const newId = await saveDiscoveredMediaToLibrary(user.uid, payload);
+    setShowAdminPanel(false);
+    setActiveSection('library');
+    setSelectedMediaId(newId);
+    setWatchingTarget({ mediaId: newId, seasonNumber: 1, episodeNumber: 1 });
+  };
+
+  if (!authReady) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[color:var(--nyxo-bg)] text-sm text-[color:var(--nyxo-text-muted)]">
+        {t(lang, 'جاري التحميل...', 'Loading...')}
+      </div>
+    );
+  }
+
+  // First-time Welcome Onboarding Page (exclusive meme image + verbatim copy)
+  if (!welcomeSeen && !verifiedSession) {
+    return (
+      <WelcomeScreen
+        lang={lang}
+        onChangeLang={handleChangeLang}
+        onNext={handleCompleteWelcome}
+      />
+    );
+  }
+
+  // 3-Option Gateway (New Signup + OTP / Returning Device Lock / Admin Google + PIN)
+  if (!user || !verifiedSession) {
+    return (
+      <LoginScreen
+        lang={lang}
+        onChangeLang={handleChangeLang}
+        onShowWelcome={handleReopenWelcome}
+        initialMode={authInitialMode}
+        initialNotice={authNotice}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[color:var(--nyxo-bg)] text-[color:var(--nyxo-text)]">
+      {/* Clean Top Navigation */}
+      <header className="sticky top-0 z-40 border-b border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)]/90 backdrop-blur-xl">
+        <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 py-3 sm:gap-8 sm:px-6">
+          {/* Zone 1: Brand Wordmark */}
+          <button
+            type="button"
+            onClick={() => {
+              setShowAdminPanel(false);
+              setWatchingTarget(null);
+              setSelectedMediaId(null);
+              setActiveSection('library');
+            }}
+            className="flex min-h-[40px] shrink-0 items-center"
+            aria-label="NYXO"
+          >
+            <img
+              src="/assets/aistudio/NYXO-removebg-preview_14e39015.png"
+              alt="NYXO"
+              className="h-8 w-auto object-contain brightness-0 invert"
+            />
+          </button>
+
+          {/* Zone 2: Navigation Links + Admin Console Tab (Admin Only) */}
+          <nav className="flex items-center gap-4 overflow-x-auto text-xs font-semibold text-[color:var(--nyxo-text-muted)] sm:gap-6 sm:text-sm">
+            <button
+              type="button"
+              onClick={() => {
+                setShowAdminPanel(false);
+                setWatchingTarget(null);
+                setSelectedMediaId(null);
+                setActiveSection('library');
+              }}
+              className={`nyxo-ease relative min-h-[40px] py-2 transition duration-200 hover:text-[color:var(--nyxo-text)] whitespace-nowrap shrink-0 ${
+                !showAdminPanel && activeSection === 'library' && !selectedMedia
+                  ? 'text-[color:var(--nyxo-text)]'
+                  : ''
+              }`}
+            >
+              <span>{t(lang, 'المكتبة', 'Library')}</span>
+              {!showAdminPanel && activeSection === 'library' && !selectedMedia && (
+                <span className="absolute inset-x-0 -bottom-[13px] h-0.5 bg-[color:var(--nyxo-accent)]" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setShowAdminPanel(false);
+                setWatchingTarget(null);
+                setSelectedMediaId(null);
+                setActiveSection('continue');
+              }}
+              className={`nyxo-ease relative flex min-h-[40px] items-center gap-1.5 py-2 transition duration-200 hover:text-[color:var(--nyxo-text)] whitespace-nowrap shrink-0 ${
+                !showAdminPanel && activeSection === 'continue' && !selectedMedia
+                  ? 'text-[color:var(--nyxo-text)]'
+                  : ''
+              }`}
+            >
+              <span>{t(lang, 'متابعة المشاهدة', 'Continue Watching')}</span>
+              {continueWatchingList.length > 0 && (
+                <span className="font-mono-tabular text-[11px] text-[color:var(--nyxo-text-subtle)]">
+                  ({continueWatchingList.length})
+                </span>
+              )}
+              {!showAdminPanel && activeSection === 'continue' && !selectedMedia && (
+                <span className="absolute inset-x-0 -bottom-[13px] h-0.5 bg-[color:var(--nyxo-accent)]" />
+              )}
+            </button>
+
+            {isVerifiedAdmin && (
+              <button
+                type="button"
+                onClick={() => {
+                  setWatchingTarget(null);
+                  setSelectedMediaId(null);
+                  setShowAdminPanel(true);
+                }}
+                className={`nyxo-ease relative flex min-h-[40px] items-center gap-1.5 py-2 transition duration-200 hover:text-[color:var(--nyxo-text)] whitespace-nowrap shrink-0 ${
+                  showAdminPanel ? 'text-[color:var(--nyxo-text)]' : ''
+                }`}
+              >
+                <ShieldCheck className="h-4 w-4" />
+                <span>{t(lang, 'لوحة الأدمن', 'Admin Panel')}</span>
+                {pendingOtpCount > 0 && (
+                  <span className="rounded-md bg-white px-1.5 py-0.5 font-mono-tabular text-[10px] font-extrabold text-black">
+                    {pendingOtpCount}
+                  </span>
+                )}
+                {showAdminPanel && (
+                  <span className="absolute inset-x-0 -bottom-[13px] h-0.5 bg-[color:var(--nyxo-accent)]" />
+                )}
+              </button>
+            )}
+          </nav>
+
+          {/* Zone 3: Language Switcher + Primary CTA + Account Sign Out */}
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleChangeLang(lang === 'ar' ? 'en' : 'ar')}
+              title={t(lang, 'تغيير اللغة إلى الإنجليزية', 'Switch to Arabic')}
+              className="nyxo-ease inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-3 py-2 text-xs font-semibold text-[color:var(--nyxo-text-muted)] transition duration-200 hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] whitespace-nowrap"
+            >
+              <Globe className="h-3.5 w-3.5" />
+              <span>{lang === 'ar' ? 'EN' : 'عربي'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsAddModalOpen(true)}
+              className="nyxo-ease inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-4 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition duration-200 hover:bg-[color:var(--nyxo-accent-hover)] whitespace-nowrap"
+            >
+              <Plus className="h-4 w-4" />
+              <span className="hidden sm:inline">{t(lang, 'إضافة محتوى', 'Add Content')}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleSignOut}
+              title={`${t(lang, 'تسجيل الخروج', 'Sign Out')} (${displayUsername})`}
+              className="nyxo-ease inline-flex min-h-[40px] shrink-0 items-center gap-2 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-3 py-2 text-xs text-[color:var(--nyxo-text-muted)] transition duration-200 hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] whitespace-nowrap"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span className="hidden max-w-[100px] truncate sm:inline">{displayUsername}</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-7xl px-4 py-8 sm:px-6">
+        {showAdminPanel && isVerifiedAdmin ? (
+          <AdminPanel
+            lang={lang}
+            onPendingOtpCountChange={setPendingOtpCount}
+            onCloseToLibrary={() => setShowAdminPanel(false)}
+          />
+        ) : selectedMedia && watchingTarget ? (
+          <WatchView
+            key={`${selectedMedia.id}_${watchingTarget.seasonNumber}_${watchingTarget.episodeNumber}`}
+            media={selectedMedia}
+            seasons={selectedSeasons}
+            isLoadingSeasons={isLoadingSeasons}
+            initialSeasonNumber={watchingTarget.seasonNumber}
+            initialEpisodeNumber={watchingTarget.episodeNumber}
+            lang={lang}
+            userId={user.uid}
+            username={displayUsername}
+            onBackToShow={() => {
+              setSelectedMediaId(selectedMedia.id);
+              setWatchingTarget(null);
+            }}
+            onBackToLibrary={() => {
+              setWatchingTarget(null);
+              setSelectedMediaId(null);
+            }}
+            onSaveProgress={handleSaveProgress}
+            onSaveEpisodeSource={handleSaveEpisodeSource}
+          />
+        ) : selectedMedia ? (
+          <ShowDetailView
+            key={selectedMedia.id}
+            media={selectedMedia}
+            seasons={selectedSeasons}
+            isLoadingSeasons={isLoadingSeasons}
+            lang={lang}
+            onBack={() => setSelectedMediaId(null)}
+            onWatchEpisode={(seasonNumber, episodeNumber) => {
+              setWatchingTarget({
+                mediaId: selectedMedia.id,
+                seasonNumber,
+                episodeNumber,
+              });
+            }}
+            onFetchRemainingSeasons={handleFetchRemainingSeasons}
+            onRefreshEpisodes={handleRefreshEpisodes}
+            onDeleteMedia={handleDeleteMedia}
+          />
+        ) : (
+          <div className="space-y-8">
+            {/* Compact Cinematic Spotlight Banner */}
+            {spotlightMedia && !loadingLibrary && (
+              <section className="relative overflow-hidden rounded-[22px] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)]">
+                {(spotlightMedia.backdropUrl || spotlightMedia.posterUrl) && (
+                  <div className="pointer-events-none absolute inset-0">
+                    <img
+                      src={spotlightMedia.backdropUrl || spotlightMedia.posterUrl}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      className="h-full w-full object-cover object-center opacity-40"
+                    />
+                    <div
+                      className={
+                        lang === 'ar'
+                          ? 'absolute inset-0 bg-gradient-to-l from-[color:var(--nyxo-bg)] via-[color:var(--nyxo-surface)]/80 to-transparent'
+                          : 'absolute inset-0 bg-gradient-to-r from-[color:var(--nyxo-bg)] via-[color:var(--nyxo-surface)]/80 to-transparent'
+                      }
+                    />
+                    <div className="absolute inset-0 bg-gradient-to-t from-[color:var(--nyxo-surface)] via-transparent to-[color:var(--nyxo-surface)]/30" />
+                  </div>
+                )}
+
+                <div className="relative z-10 flex flex-col justify-between gap-6 p-6 sm:flex-row sm:items-end sm:p-9 lg:min-h-[260px]">
+                  <div className="max-w-2xl space-y-3">
+                    <p className="text-xs font-semibold tracking-wide text-[color:var(--nyxo-text-muted)]">
+                      {spotlightMedia.lastPositionSeconds > 5
+                        ? t(lang, 'متابعة المشاهدة', 'Continue Watching')
+                        : t(lang, 'أضيف مؤخراً إلى مكتبتك', 'Recently Added to Your Library')}
+                    </p>
+                    <h2 className="text-2xl font-extrabold tracking-tight text-[color:var(--nyxo-text)] sm:text-4xl text-balance">
+                      {spotlightMedia.title}
+                    </h2>
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[color:var(--nyxo-text-muted)]">
+                      {spotlightMedia.rating && (
+                        <>
+                          <span className="inline-flex items-center gap-1 font-mono-tabular font-bold text-[color:var(--nyxo-text)]">
+                            <Star className="h-3.5 w-3.5 fill-white text-white" />
+                            <span>{spotlightMedia.rating}</span>
+                          </span>
+                          <span aria-hidden="true">·</span>
+                        </>
+                      )}
+                      <span>{mediaTypeLabelTranslated(spotlightMedia.mediaType, lang)}</span>
+                      {spotlightMedia.year > 0 && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono-tabular">{spotlightMedia.year}</span>
+                        </>
+                      )}
+                      {spotlightMedia.lastPositionSeconds > 5 && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono-tabular text-[color:var(--nyxo-text)]">
+                            {spotlightMedia.mediaType !== 'movie'
+                              ? lang === 'ar'
+                                ? `م${spotlightMedia.lastWatchedSeason || 1} ح${spotlightMedia.lastWatchedEpisode || 1} · `
+                                : `S${spotlightMedia.lastWatchedSeason || 1} E${spotlightMedia.lastWatchedEpisode || 1} · `
+                              : ''}
+                            {formatPlaybackTime(spotlightMedia.lastPositionSeconds)}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    {spotlightMedia.synopsis && (
+                      <p className="line-clamp-2 max-w-xl text-xs leading-relaxed text-[color:var(--nyxo-text-muted)] sm:text-sm">
+                        {spotlightMedia.synopsis}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex shrink-0 flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedMediaId(spotlightMedia.id);
+                        setWatchingTarget({
+                          mediaId: spotlightMedia.id,
+                          seasonNumber: spotlightMedia.lastWatchedSeason || 1,
+                          episodeNumber: spotlightMedia.lastWatchedEpisode || 1,
+                        });
+                      }}
+                      className="nyxo-ease inline-flex min-h-[44px] items-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-6 py-2.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] shadow-lg transition duration-200 hover:bg-[color:var(--nyxo-accent-hover)] whitespace-nowrap"
+                    >
+                      <Play className="h-3.5 w-3.5 fill-current" />
+                      <span>
+                        {spotlightMedia.lastPositionSeconds > 5
+                          ? t(lang, 'متابعة المشاهدة', 'Continue Watching')
+                          : t(lang, 'مشاهدة الآن', 'Watch Now')}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setWatchingTarget(null);
+                        setSelectedMediaId(spotlightMedia.id);
+                      }}
+                      className="nyxo-ease inline-flex min-h-[44px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)]/80 px-5 py-2.5 text-xs font-semibold text-[color:var(--nyxo-text)] backdrop-blur-md transition duration-200 hover:bg-[color:var(--nyxo-surface-hover)] whitespace-nowrap"
+                    >
+                      <Info className="h-3.5 w-3.5" />
+                      <span>{t(lang, 'التفاصيل', 'Details')}</span>
+                    </button>
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {/* Library Heading + Clean Filters & Search */}
+            <section className="space-y-4 border-b border-[color:var(--nyxo-border)] pb-5">
+              <div className="flex flex-wrap items-baseline justify-between gap-3">
+                <div className="flex items-baseline gap-3">
+                  <h1 className="text-xl font-extrabold tracking-tight text-[color:var(--nyxo-text)] sm:text-2xl">
+                    {activeSection === 'continue'
+                      ? t(lang, 'متابعة المشاهدة', 'Continue Watching')
+                      : t(lang, 'مكتبتي', 'My Library')}
+                  </h1>
+                  <span className="font-mono-tabular text-xs text-[color:var(--nyxo-text-subtle)]">
+                    {filteredLibrary.length} {t(lang, 'عمل', filteredLibrary.length === 1 ? 'title' : 'titles')}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { id: 'all', label: t(lang, 'الكل', 'All') },
+                      { id: 'movie', label: t(lang, 'أفلام', 'Movies') },
+                      { id: 'series', label: t(lang, 'مسلسلات', 'Series') },
+                      { id: 'anime', label: t(lang, 'أنمي', 'Anime') },
+                      { id: 'cartoon', label: t(lang, 'كرتون', 'Cartoons') },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setFilterType(tab.id)}
+                      className={`nyxo-ease inline-flex min-h-[36px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] px-3.5 py-1.5 text-xs font-semibold transition duration-150 whitespace-nowrap ${
+                        filterType === tab.id
+                          ? 'bg-[color:var(--nyxo-text)] text-[color:var(--nyxo-bg)]'
+                          : 'bg-[color:var(--nyxo-surface)] text-[color:var(--nyxo-text-muted)] hover:bg-[color:var(--nyxo-surface-2)] hover:text-[color:var(--nyxo-text)]'
+                      }`}
+                    >
+                      <span>{tab.label}</span>
+                      {typeCounts[tab.id] > 0 && (
+                        <span
+                          className={`font-mono-tabular text-[11px] ${
+                            filterType === tab.id
+                              ? 'text-neutral-600'
+                              : 'text-[color:var(--nyxo-text-subtle)]'
+                          }`}
+                        >
+                          {typeCounts[tab.id]}
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="relative w-full sm:w-80">
+                  <Search
+                    className={`pointer-events-none absolute top-1/2 h-4 w-4 -translate-y-1/2 text-[color:var(--nyxo-text-subtle)] ${
+                      lang === 'ar' ? 'right-3.5' : 'left-3.5'
+                    }`}
+                  />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder={t(lang, 'ابحث داخل مكتبتك...', 'Search your library...')}
+                    className={`min-h-[40px] w-full rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] py-2 text-xs text-[color:var(--nyxo-text)] placeholder:text-[color:var(--nyxo-text-subtle)] focus:border-[color:var(--nyxo-border-strong)] focus:outline-none ${
+                      lang === 'ar' ? 'pr-10 pl-9' : 'pl-10 pr-9'
+                    }`}
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      aria-label={t(lang, 'مسح البحث', 'Clear search')}
+                      className={`absolute top-1/2 -translate-y-1/2 rounded p-1 text-[color:var(--nyxo-text-subtle)] transition hover:text-[color:var(--nyxo-text)] ${
+                        lang === 'ar' ? 'left-3' : 'right-3'
+                      }`}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </section>
+
+            {/* Frameless Cinematic Poster Grid (Exact Original Card Styling) */}
+            {loadingLibrary ? (
+              <div className="grid grid-cols-2 gap-x-5 gap-y-7 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+                {Array.from({ length: 6 }).map((_, i) => (
+                  <div key={i} className="space-y-3">
+                    <div className="aspect-[2/3] animate-pulse rounded-[var(--nyxo-radius-card)] bg-[color:var(--nyxo-surface)]" />
+                    <div className="h-3.5 w-3/4 animate-pulse rounded bg-[color:var(--nyxo-surface)]" />
+                  </div>
+                ))}
+              </div>
+            ) : filteredLibrary.length === 0 ? (
+              <div className="flex flex-col items-center justify-center gap-4 rounded-[22px] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-6 py-20 text-center">
+                <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)] text-[color:var(--nyxo-text)]">
+                  {activeSection === 'continue' ? (
+                    <Tv className="h-6 w-6" />
+                  ) : (
+                    <Film className="h-6 w-6" />
+                  )}
+                </div>
+                <div className="max-w-md space-y-1.5">
+                  <h2 className="text-lg font-bold text-[color:var(--nyxo-text)]">
+                    {library.length === 0
+                      ? t(lang, 'مكتبتك فارغة حالياً', 'Your library is empty')
+                      : t(lang, 'لا توجد نتائج مطابقة للبحث', 'No matching results')}
+                  </h2>
+                  <p className="text-xs leading-relaxed text-[color:var(--nyxo-text-muted)]">
+                    {library.length === 0
+                      ? t(
+                          lang,
+                          'اضغط على زر "إضافة محتوى" واكتب اسم أي فيلم أو مسلسل أو أنمي أو كرتون ليتم جلبه وترتيبه في مكتبتك.',
+                          'Click "Add Content" and search for any movie, series, anime, or cartoon to add it to your library.'
+                        )
+                      : t(lang, 'جرّب تغيير التصنيف أو البحث باسم آخر.', 'Try switching filters or searching another title.')}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsAddModalOpen(true)}
+                  className="nyxo-ease inline-flex min-h-[42px] items-center gap-2 rounded-full bg-[color:var(--nyxo-accent)] px-6 py-2.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition duration-200 hover:bg-[color:var(--nyxo-accent-hover)]"
+                >
+                  <Plus className="h-4 w-4" />
+                  <span>{t(lang, 'إضافة محتوى الآن', 'Add Content Now')}</span>
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-x-5 gap-y-8 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+                {filteredLibrary.map((item) => {
+                  const pct =
+                    item.lastDurationSeconds > 0
+                      ? Math.min(
+                          100,
+                          Math.round((item.lastPositionSeconds / item.lastDurationSeconds) * 100)
+                        )
+                      : 0;
+
+                  return (
+                    <div
+                      key={item.id}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        const x = Math.min(e.clientX, window.innerWidth - 220);
+                        const y = Math.min(e.clientY, window.innerHeight - 130);
+                        setContextMenu({ x, y, item });
+                      }}
+                      className="group relative flex flex-col"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (activeSection === 'continue') {
+                            setSelectedMediaId(item.id);
+                            setWatchingTarget({
+                              mediaId: item.id,
+                              seasonNumber: item.lastWatchedSeason || 1,
+                              episodeNumber: item.lastWatchedEpisode || 1,
+                            });
+                          } else {
+                            setWatchingTarget(null);
+                            setSelectedMediaId(item.id);
+                          }
+                        }}
+                        className="flex flex-1 flex-col text-start focus-visible:outline-none"
+                      >
+                        {/* Frameless Elevated Poster Artwork */}
+                        <div className="nyxo-ease relative aspect-[2/3] w-full overflow-hidden rounded-[var(--nyxo-radius-card)] bg-[color:var(--nyxo-surface)] ring-1 ring-white/10 shadow-[0_14px_32px_rgba(0,0,0,0.5)] transition duration-200 group-hover:-translate-y-1 group-hover:ring-white/40 group-hover:shadow-[0_20px_42px_rgba(0,0,0,0.7)]">
+                          <MediaPoster
+                            src={item.posterUrl}
+                            alt={item.title}
+                            mediaType={item.mediaType}
+                            className="nyxo-ease h-full w-full object-cover transition duration-300 group-hover:scale-[1.04]"
+                          />
+                          <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/65 via-transparent to-transparent opacity-60 transition duration-200 group-hover:opacity-85" />
+
+                          {/* Centered Hover Play Circle */}
+                          <div className="nyxo-ease pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 transition duration-200 group-hover:opacity-100">
+                            <span className="flex h-11 w-11 items-center justify-center rounded-full bg-white/95 text-black shadow-xl backdrop-blur-sm">
+                              <Play className="h-4 w-4 fill-current" />
+                            </span>
+                          </div>
+
+                          {pct > 0 && (
+                            <div className="absolute inset-x-3 bottom-2.5 h-1 overflow-hidden rounded-full bg-white/25">
+                              <div
+                                className="h-full rounded-full bg-white"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Unboxed Floating Typography Below Artwork */}
+                        <div className="space-y-1 pt-3">
+                          <h3 className="line-clamp-1 text-sm font-bold text-[color:var(--nyxo-text)] transition group-hover:text-white">
+                            {item.title}
+                          </h3>
+                          <p className="flex flex-wrap items-center gap-x-1.5 text-[11px] text-[color:var(--nyxo-text-muted)]">
+                            {item.rating && (
+                              <>
+                                <span className="inline-flex items-center gap-0.5 font-mono-tabular font-semibold text-[color:var(--nyxo-text)]">
+                                  <Star className="h-2.5 w-2.5 fill-white text-white" />
+                                  <span>{item.rating}</span>
+                                </span>
+                                <span aria-hidden="true">·</span>
+                              </>
+                            )}
+                            <span>{mediaTypeLabelTranslated(item.mediaType, lang)}</span>
+                            {item.year > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono-tabular">{item.year}</span>
+                              </>
+                            )}
+                            {item.mediaType !== 'movie' && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono-tabular">
+                                  {item.totalEpisodes} {t(lang, 'حلقة', item.totalEpisodes === 1 ? 'ep' : 'eps')}
+                                </span>
+                              </>
+                            )}
+                          </p>
+
+                          {item.lastPositionSeconds > 5 && (
+                            <p className="font-mono-tabular text-[11px] font-medium text-[color:var(--nyxo-text)]">
+                              {item.mediaType !== 'movie'
+                                ? lang === 'ar'
+                                  ? `م${item.lastWatchedSeason} ح${item.lastWatchedEpisode} · `
+                                  : `S${item.lastWatchedSeason} E${item.lastWatchedEpisode} · `
+                                : ''}
+                              {formatPlaybackTime(item.lastPositionSeconds)}
+                            </p>
+                          )}
+                        </div>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </main>
+
+      {/* Right-Click Context Menu on Library Cards */}
+      {contextMenu && (
+        <div
+          style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+          onClick={(e) => e.stopPropagation()}
+          className="fixed z-50 w-52 overflow-hidden rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)]/95 p-1.5 shadow-2xl backdrop-blur-md"
+        >
+          <div className="truncate border-b border-[color:var(--nyxo-border)] px-3 py-1.5 text-[11px] font-semibold text-[color:var(--nyxo-text-muted)]">
+            {contextMenu.item.title}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const id = contextMenu.item.id;
+              setContextMenu(null);
+              setSelectedMediaId(id);
+            }}
+            className="mt-1 flex w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-start text-xs font-medium text-[color:var(--nyxo-text)] transition hover:bg-[color:var(--nyxo-surface-hover)]"
+          >
+            <Play className="h-3.5 w-3.5 fill-current text-[color:var(--nyxo-accent)]" />
+            <span>{t(lang, 'فتح ومشاهدة', 'Open & Watch')}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const id = contextMenu.item.id;
+              setContextMenu(null);
+              handleDeleteMedia(id);
+            }}
+            className="flex w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-start text-xs font-medium text-red-300 transition hover:bg-red-500/15 hover:text-red-200"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            <span>{t(lang, 'حذف من المكتبة', 'Remove from Library')}</span>
+          </button>
+        </div>
+      )}
+
+      <AddContentModal
+        isOpen={isAddModalOpen}
+        lang={lang}
+        userId={user.uid}
+        username={displayUsername}
+        onClose={() => setIsAddModalOpen(false)}
+        onConfirmAdd={handleConfirmAddMedia}
+      />
+
+      <ImportBridgeModal
+        importData={pendingImport}
+        lang={lang}
+        userId={user.uid}
+        library={library}
+        onClose={() => setPendingImport(null)}
+        onAttachToEpisode={handleAttachImportedStream}
+        onCreateNewCard={handleCreateNewCardFromImport}
+      />
+    </div>
+  );
+}

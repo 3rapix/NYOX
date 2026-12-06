@@ -1,0 +1,8 @@
+{
+  "name": "NYXO",
+  "description": "منصة مشاهدة ذكية للأفلام والمسلسلات والأنمي والكرتون مع تتبع التقدم والمشاهدة الجماعية المتزامنة.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

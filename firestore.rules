@@ -1,0 +1,416 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core helper primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAdmin() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == '3rapix@gmail.com';
+    }
+
+    function isVerifiedMember() {
+      return request.auth != null && (
+        request.auth.token.email_verified == true
+        || (
+          request.auth.token.firebase.sign_in_provider == 'password'
+          && request.auth.token.email is string
+          && request.auth.token.email.matches('^u_[a-f0-9]{16}@users\\.nyxo\\.local$')
+        )
+      );
+    }
+
+    function isSignedIn() {
+      return isAdmin() || isVerifiedMember();
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isOwnerNotBanned(userId) {
+      return isOwner(userId)
+        && (!exists(/databases/$(database)/documents/users/$(userId))
+            || !('status' in get(/databases/$(database)/documents/users/$(userId)).data)
+            || get(/databases/$(database)/documents/users/$(userId)).data.status != 'banned');
+    }
+
+    function isLegacyUserDoc(data) {
+      return !('role' in data)
+        || !('username' in data)
+        || !('status' in data)
+        || !('trustedDeviceCount' in data)
+        || !('trustedDeviceIds' in data)
+        || !('trustedDeviceLabels' in data);
+    }
+
+    // Entity validation blueprints
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'username', 'displayName', 'email', 'role', 'status',
+          'trustedDeviceCount', 'trustedDeviceIds', 'trustedDeviceLabels',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'username', 'displayName', 'email', 'photoURL', 'role', 'status',
+          'trustedDeviceCount', 'trustedDeviceIds', 'trustedDeviceLabels',
+          'lastDeviceId', 'lastDeviceLabel',
+          'currentWatchingTitle', 'currentWatchingMeta', 'currentWatchingAt',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && (isAdmin() || data.uid == request.auth.uid)
+        && data.username is string && data.username.size() >= 1 && data.username.size() <= 64
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 1000))
+        && data.role in ['user', 'admin']
+        && data.status in ['pending', 'approved', 'banned']
+        && data.trustedDeviceCount is int && data.trustedDeviceCount >= 0 && data.trustedDeviceCount <= 20
+        && data.trustedDeviceIds is list && data.trustedDeviceIds.size() <= 20 && (data.trustedDeviceIds.size() == 0 || data.trustedDeviceIds[0] is string)
+        && data.trustedDeviceLabels is list && data.trustedDeviceLabels.size() <= 20 && (data.trustedDeviceLabels.size() == 0 || data.trustedDeviceLabels[0] is string)
+        && (!('lastDeviceId' in data) || (data.lastDeviceId is string && data.lastDeviceId.size() <= 128))
+        && (!('lastDeviceLabel' in data) || (data.lastDeviceLabel is string && data.lastDeviceLabel.size() <= 160))
+        && (!('currentWatchingTitle' in data) || (data.currentWatchingTitle is string && data.currentWatchingTitle.size() <= 200))
+        && (!('currentWatchingMeta' in data) || (data.currentWatchingMeta is string && data.currentWatchingMeta.size() <= 200))
+        && (!('currentWatchingAt' in data) || data.currentWatchingAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminSecurity(data, docId) {
+      return data.keys().hasAll(['id', 'pinHash', 'pinSalt', 'updatedBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'pinHash', 'pinSalt', 'updatedBy', 'createdAt', 'updatedAt'])
+        && data.id == docId
+        && isValidId(data.id)
+        && data.pinHash is string && data.pinHash.size() >= 16 && data.pinHash.size() <= 256
+        && data.pinSalt is string && data.pinSalt.size() >= 8 && data.pinSalt.size() <= 128
+        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidActivityLog(data, logId) {
+      return data.keys().hasAll(['id', 'uid', 'username', 'eventType', 'summary', 'createdAt'])
+        && data.keys().hasOnly(['id', 'uid', 'username', 'eventType', 'summary', 'detail', 'deviceId', 'deviceLabel', 'createdAt'])
+        && data.id == logId
+        && isValidId(data.id)
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.username is string && data.username.size() >= 1 && data.username.size() <= 64
+        && data.eventType in ['search_miss', 'source_error', 'playback_error', 'watching', 'new_device_attempt', 'signup_otp']
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300
+        && (!('detail' in data) || (data.detail is string && data.detail.size() <= 800))
+        && (!('deviceId' in data) || (data.deviceId is string && data.deviceId.size() <= 128))
+        && (!('deviceLabel' in data) || (data.deviceLabel is string && data.deviceLabel.size() <= 160))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPendingOtp(data, otpId) {
+      return data.keys().hasAll([
+          'id', 'uid', 'username', 'requestType', 'deviceId',
+          'deviceLabel', 'code', 'expiresAtMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'uid', 'username', 'requestType', 'deviceId',
+          'deviceLabel', 'ip', 'code', 'expiresAtMs', 'createdAt'
+        ])
+        && data.id == otpId
+        && isValidId(data.id)
+        && isValidId(data.uid)
+        && (isAdmin() || data.uid == request.auth.uid)
+        && data.username is string && data.username.size() >= 1 && data.username.size() <= 64
+        && data.requestType in ['signup', 'new_device']
+        && data.deviceId is string && data.deviceId.size() >= 8 && data.deviceId.size() <= 128
+        && data.deviceLabel is string && data.deviceLabel.size() >= 1 && data.deviceLabel.size() <= 160
+        && (!('ip' in data) || (data.ip is string && data.ip.size() <= 64))
+        && data.code is string && data.code.size() == 6 && data.code.matches('^\\d{6}$')
+        && data.expiresAtMs is int && data.expiresAtMs > 0
+        && data.createdAt is timestamp;
+    }
+
+    function isValidLibraryMedia(data, userId, mediaId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'title', 'mediaType', 'year',
+          'totalEpisodes', 'totalSeasons', 'loadedSeasonsCount',
+          'subtitleLanguage', 'hasMoreSeasons', 'lastWatchedSeason',
+          'lastWatchedEpisode', 'lastPositionSeconds', 'lastDurationSeconds',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'title', 'originalTitle', 'mediaType', 'year',
+          'totalEpisodes', 'totalSeasons', 'loadedSeasonsCount',
+          'subtitleLanguage', 'posterUrl', 'backdropUrl', 'logoUrl', 'synopsis',
+          'rating', 'genres', 'externalId', 'imdbId', 'tmdbId', 'provider', 'hasMoreSeasons',
+          'lastWatchedSeason', 'lastWatchedEpisode', 'lastWatchedEpisodeTitle',
+          'lastPositionSeconds', 'lastDurationSeconds', 'createdAt', 'updatedAt'
+        ])
+        && data.id == mediaId
+        && isValidId(data.id)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && (!('originalTitle' in data) || (data.originalTitle is string && data.originalTitle.size() <= 200))
+        && data.mediaType in ['movie', 'series', 'anime', 'cartoon']
+        && data.year is int && data.year >= 1880 && data.year <= 2100
+        && data.totalEpisodes is int && data.totalEpisodes >= 0 && data.totalEpisodes <= 10000
+        && data.totalSeasons is int && data.totalSeasons >= 0 && data.totalSeasons <= 200
+        && data.loadedSeasonsCount is int && data.loadedSeasonsCount >= 0 && data.loadedSeasonsCount <= 200
+        && data.subtitleLanguage is string && data.subtitleLanguage.size() <= 80
+        && (!('posterUrl' in data) || (data.posterUrl is string && data.posterUrl.size() <= 1200))
+        && (!('backdropUrl' in data) || (data.backdropUrl is string && data.backdropUrl.size() <= 1200))
+        && (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 1200))
+        && (!('synopsis' in data) || (data.synopsis is string && data.synopsis.size() <= 3000))
+        && (!('rating' in data) || (data.rating is string && data.rating.size() <= 24))
+        && (!('genres' in data) || (data.genres is list && data.genres.size() <= 12 && (data.genres.size() == 0 || data.genres[0] is string)))
+        && (!('externalId' in data) || (data.externalId is string && data.externalId.size() <= 120))
+        && (!('imdbId' in data) || (data.imdbId is string && data.imdbId.size() <= 40))
+        && (!('tmdbId' in data) || (data.tmdbId is string && data.tmdbId.size() <= 40))
+        && (!('provider' in data) || (data.provider is string && data.provider.size() <= 60))
+        && data.hasMoreSeasons is bool
+        && data.lastWatchedSeason is int && data.lastWatchedSeason >= 0 && data.lastWatchedSeason <= 200
+        && data.lastWatchedEpisode is int && data.lastWatchedEpisode >= 0 && data.lastWatchedEpisode <= 10000
+        && (!('lastWatchedEpisodeTitle' in data) || (data.lastWatchedEpisodeTitle is string && data.lastWatchedEpisodeTitle.size() <= 240))
+        && (data.lastPositionSeconds is int || data.lastPositionSeconds is float) && data.lastPositionSeconds >= 0
+        && (data.lastDurationSeconds is int || data.lastDurationSeconds is float) && data.lastDurationSeconds >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMediaSeason(data, userId, mediaId, seasonId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'mediaId', 'seasonNumber', 'title',
+          'episodeCount', 'subtitleStatus', 'episodes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'mediaId', 'seasonNumber', 'title', 'year',
+          'episodeCount', 'subtitleStatus', 'episodes', 'createdAt', 'updatedAt'
+        ])
+        && data.id == seasonId
+        && isValidId(data.id)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.mediaId == mediaId
+        && data.seasonNumber is int && data.seasonNumber >= 0 && data.seasonNumber <= 200
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && (!('year' in data) || (data.year is int && data.year >= 1880 && data.year <= 2100))
+        && data.episodeCount is int && data.episodeCount >= 0 && data.episodeCount <= 2000
+        && data.subtitleStatus is string && data.subtitleStatus.size() <= 80
+        && data.episodes is list && data.episodes.size() <= 500 && (data.episodes.size() == 0 || data.episodes[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Admin PIN Hash Vault (Admin-only)
+    match /admin/{docId} {
+      allow get: if isValidId(docId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(docId)
+        && isAdmin()
+        && isValidAdminSecurity(incoming(), docId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(docId)
+        && isAdmin()
+        && isValidAdminSecurity(incoming(), docId)
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['pinHash', 'pinSalt', 'updatedBy', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Silent Monitoring Telemetry (Write-only for signed-in users; Read/List/Delete strictly Admin)
+    match /activity_logs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(logId)
+        && isSignedIn()
+        && isValidActivityLog(incoming(), logId)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(logId) && isAdmin();
+    }
+
+    // Write-once Server 90s OTP Queue (Strictly invisible to regular users; Read/Delete strictly Admin)
+    match /pending_otps/{otpId} {
+      allow get: if isValidId(otpId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(otpId)
+        && isSignedIn()
+        && isValidPendingOtp(incoming(), otpId)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(otpId) && isAdmin();
+    }
+
+    // Private User Profile (PII isolated to owner + admin)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().role == 'admin' && incoming().status == 'approved')
+          || (
+            incoming().role == 'user'
+            && incoming().status == 'pending'
+            && incoming().trustedDeviceCount == 0
+            && incoming().trustedDeviceIds.size() == 0
+            && incoming().trustedDeviceLabels.size() == 0
+          )
+        );
+      allow update: if isValidId(userId)
+        && isSignedIn()
+        && isValidUserProfile(incoming(), userId)
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Admin updating or repairing their own profile (handles missing/non-timestamp createdAt or stripped legacy keys)
+          (isAdmin()
+            && request.auth.uid == userId
+            && incoming().uid == userId
+            && incoming().email == request.auth.token.email
+            && incoming().role == 'admin'
+            && incoming().status == 'approved'
+            && (
+              (!('createdAt' in existing()) || !(existing().createdAt is timestamp)) && incoming().createdAt == request.time
+              || ('createdAt' in existing() && existing().createdAt is timestamp && incoming().createdAt == existing().createdAt)
+            )
+            && incoming().diff(existing()).changedKeys().hasOnly([
+              'uid', 'username', 'displayName', 'email', 'photoURL', 'role', 'status',
+              'trustedDeviceCount', 'trustedDeviceIds', 'trustedDeviceLabels',
+              'lastDeviceId', 'lastDeviceLabel', 'currentWatchingTitle', 'currentWatchingMeta', 'currentWatchingAt',
+              'createdAt', 'updatedAt'
+            ])
+          )
+          // Action 2: Legacy doc migration for regular users (zero self-elevation enforced)
+          || (isOwner(userId)
+            && isLegacyUserDoc(existing())
+            && (!('uid' in existing()) || incoming().uid == existing().uid)
+            && (!('email' in existing()) || incoming().email == existing().email)
+            && (
+              (!('createdAt' in existing()) || !(existing().createdAt is timestamp)) && incoming().createdAt == request.time
+              || ('createdAt' in existing() && existing().createdAt is timestamp && incoming().createdAt == existing().createdAt)
+            )
+            && incoming().role == 'user'
+            && incoming().status == 'pending'
+            && incoming().trustedDeviceCount == 0
+            && incoming().trustedDeviceIds.size() == 0
+            && incoming().trustedDeviceLabels.size() == 0
+            && incoming().diff(existing()).changedKeys().hasOnly([
+              'uid', 'username', 'displayName', 'email', 'photoURL', 'role', 'status',
+              'trustedDeviceCount', 'trustedDeviceIds', 'trustedDeviceLabels',
+              'lastDeviceId', 'lastDeviceLabel', 'createdAt', 'updatedAt'
+            ])
+          )
+          // Action 3: Admin managing another user's approval / ban / devices (role immutable)
+          || (isAdmin()
+            && 'role' in existing()
+            && 'username' in existing()
+            && (!('uid' in existing()) || incoming().uid == existing().uid)
+            && (!('email' in existing()) || incoming().email == existing().email)
+            && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+            && incoming().username == existing().username
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'trustedDeviceCount', 'trustedDeviceIds', 'trustedDeviceLabels',
+              'displayName', 'photoURL', 'lastDeviceId', 'lastDeviceLabel', 'updatedAt'
+            ])
+          )
+          // Action 4: Regular non-banned user updating allowed self fields (role/username/status immutable)
+          || (isOwner(userId)
+            && 'role' in existing()
+            && 'username' in existing()
+            && 'status' in existing()
+            && existing().status != 'banned'
+            && (!('uid' in existing()) || incoming().uid == existing().uid)
+            && (!('email' in existing()) || incoming().email == existing().email)
+            && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+            && incoming().username == existing().username
+            && incoming().role == existing().role
+            && (
+              incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt'])
+              || incoming().diff(existing()).affectedKeys().hasOnly(['lastDeviceId', 'lastDeviceLabel', 'updatedAt'])
+              || incoming().diff(existing()).affectedKeys().hasOnly(['currentWatchingTitle', 'currentWatchingMeta', 'currentWatchingAt', 'updatedAt'])
+            )
+          )
+        );
+      allow delete: if false;
+
+      // User's Personal Media Library (owner not banned, or admin inspection)
+      match /library/{mediaId} {
+        allow get: if isValidId(userId) && isValidId(mediaId) && (isOwnerNotBanned(userId) || isAdmin());
+        allow list: if isAdmin() || (isOwnerNotBanned(userId) && resource.data.ownerId == request.auth.uid);
+        allow create: if isValidId(userId) && isValidId(mediaId)
+          && isOwnerNotBanned(userId)
+          && isValidLibraryMedia(incoming(), userId, mediaId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(mediaId)
+          && isOwnerNotBanned(userId)
+          && isValidLibraryMedia(incoming(), userId, mediaId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'lastWatchedSeason', 'lastWatchedEpisode', 'lastWatchedEpisodeTitle',
+              'lastPositionSeconds', 'lastDurationSeconds', 'updatedAt'
+            ])
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'totalSeasons', 'totalEpisodes', 'loadedSeasonsCount',
+              'hasMoreSeasons', 'subtitleLanguage', 'updatedAt'
+            ])
+          );
+        allow delete: if isValidId(userId) && isValidId(mediaId) && isOwnerNotBanned(userId);
+
+        // Seasons Subcollection (uses existsAfter for atomic batch create with parent)
+        match /seasons/{seasonId} {
+          allow get: if isValidId(userId) && isValidId(mediaId) && isValidId(seasonId)
+            && (isOwnerNotBanned(userId) || isAdmin())
+            && exists(/databases/$(database)/documents/users/$(userId)/library/$(mediaId));
+          allow list: if isAdmin() || (isOwnerNotBanned(userId) && resource.data.ownerId == request.auth.uid);
+          allow create: if isValidId(userId) && isValidId(mediaId) && isValidId(seasonId)
+            && isOwnerNotBanned(userId)
+            && isValidMediaSeason(incoming(), userId, mediaId, seasonId)
+            && existsAfter(/databases/$(database)/documents/users/$(userId)/library/$(mediaId))
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time;
+          allow update: if isValidId(userId) && isValidId(mediaId) && isValidId(seasonId)
+            && isOwnerNotBanned(userId)
+            && isValidMediaSeason(incoming(), userId, mediaId, seasonId)
+            && incoming().id == existing().id
+            && incoming().ownerId == existing().ownerId
+            && incoming().mediaId == existing().mediaId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['episodes', 'episodeCount', 'subtitleStatus', 'updatedAt']);
+          allow delete: if isValidId(userId) && isValidId(mediaId) && isValidId(seasonId) && isOwnerNotBanned(userId);
+        }
+      }
+    }
+  }
+}

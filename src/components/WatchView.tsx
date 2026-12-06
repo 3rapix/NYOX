@@ -1,0 +1,792 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  ChevronLeft,
+  ChevronRight,
+  Loader2,
+  Play,
+} from 'lucide-react';
+import type {
+  EpisodeItem,
+  LibraryMedia,
+  MediaType,
+  SeasonData,
+  SourceType,
+  SubtitleTrackOption,
+  WebSourceLink,
+} from '../types/media';
+import { apiFetch, getDeviceLabel, getOrCreateDeviceId, reportTelemetryEvent } from '../lib/apiClient';
+import { logSilentActivity, updateCurrentWatching } from '../lib/firebase';
+import { formatPlaybackTime, normalizeVideoSource } from '../lib/formatTime';
+import { t, toFriendlyErrorMessage, type AppLang } from '../lib/i18n';
+import { NyxoPlayer } from './NyxoPlayer';
+
+const LEGACY_BLOCKED_EMBED_RE =
+  /youtube\.com|youtu\.be|nontongo\.win|smashystream\.com|vidrock\.net|mapple\.fun|vidfast\.vc|vidsrc\.to|111movies\.com|vidsrc\.me|autoembed\.co|autoembed\.me|vidfast\.pro|vidsrc\.su|vidnest\.fun|2embed\.cc|vidsrc\.wtf|cinemaos\.tech|vidsrc\.ru|vidlink\.pro|vaplayer\.ru/i;
+
+interface WatchViewProps {
+  media: LibraryMedia;
+  seasons: SeasonData[];
+  isLoadingSeasons: boolean;
+  initialSeasonNumber: number;
+  initialEpisodeNumber: number;
+  lang: AppLang;
+  userId?: string;
+  username?: string;
+  onBackToShow: () => void;
+  onBackToLibrary: () => void;
+  onSaveProgress: (
+    mediaId: string,
+    seasonNumber: number,
+    episodeNumber: number,
+    episodeTitle: string,
+    positionSeconds: number,
+    durationSeconds: number
+  ) => Promise<void>;
+  onSaveEpisodeSource: (
+    mediaId: string,
+    seasonId: string,
+    episodes: EpisodeItem[]
+  ) => Promise<void>;
+}
+
+export function WatchView({
+  media,
+  seasons,
+  isLoadingSeasons,
+  initialSeasonNumber,
+  initialEpisodeNumber,
+  lang,
+  userId,
+  username,
+  onBackToShow,
+  onBackToLibrary,
+  onSaveProgress,
+  onSaveEpisodeSource,
+}: WatchViewProps) {
+  const [activeSeasonNum, setActiveSeasonNum] = useState(initialSeasonNumber || 1);
+  const [activeEpisodeNum, setActiveEpisodeNum] = useState(initialEpisodeNumber || 1);
+
+  const [isSearchingSources, setIsSearchingSources] = useState(false);
+  const [sourceFetchError, setSourceFetchError] = useState('');
+  const [webSources, setWebSources] = useState<WebSourceLink[]>([]);
+  const [availableSubtitles, setAvailableSubtitles] = useState<SubtitleTrackOption[]>([]);
+  const [manualPickedUrl, setManualPickedUrl] = useState<string | null>(null);
+  const [resyncedSubUrl, setResyncedSubUrl] = useState<string | null>(null);
+  const [isResyncingSubtitles, setIsResyncingSubtitles] = useState(false);
+  const [preferredSubLang, setPreferredSubLang] = useState('ar');
+  const triedSubUrlsRef = useRef<Set<string>>(new Set());
+
+  const isArabicOrigin = Boolean(
+    (media.subtitleLanguage?.includes('عربي') && !media.subtitleLanguage?.includes('مترجم')) ||
+      media.provider?.includes('المحتوى العربي') ||
+      (!media.imdbId &&
+        !media.tmdbId &&
+        /[\u0600-\u06FF]/.test(media.originalTitle || media.title))
+  );
+
+  useEffect(() => {
+    setActiveSeasonNum(initialSeasonNumber || 1);
+    setActiveEpisodeNum(initialEpisodeNumber || 1);
+  }, [media.id, initialSeasonNumber, initialEpisodeNumber]);
+
+  const flatPlaylist = useMemo(() => {
+    const list: Array<{ season: SeasonData; episode: EpisodeItem }> = [];
+    for (const season of seasons) {
+      for (const episode of season.episodes) {
+        list.push({ season, episode });
+      }
+    }
+    return list;
+  }, [seasons]);
+
+  const currentSeason =
+    seasons.find((s) => s.seasonNumber === activeSeasonNum) || seasons[0];
+  const currentEpisode: EpisodeItem | undefined =
+    currentSeason?.episodes.find((e) => e.number === activeEpisodeNum) ||
+    currentSeason?.episodes[0];
+
+  const currentIndex = flatPlaylist.findIndex(
+    (entry) =>
+      entry.season.seasonNumber === currentSeason?.seasonNumber &&
+      entry.episode.number === currentEpisode?.number
+  );
+  const prevItem = currentIndex > 0 ? flatPlaylist[currentIndex - 1] : null;
+  const nextItem =
+    currentIndex >= 0 && currentIndex < flatPlaylist.length - 1
+      ? flatPlaylist[currentIndex + 1]
+      : null;
+
+  const isSubMovie = Boolean(
+    currentSeason && currentSeason.seasonNumber >= 100 && currentSeason.seasonNumber < 150
+  );
+  const effectiveWatchMediaType: MediaType = isSubMovie ? 'movie' : media.mediaType;
+  const epImdbId = currentEpisode?.imdbId || media.imdbId || '';
+  const epTmdbId = currentEpisode?.tmdbId || media.tmdbId || '';
+  const epSubTitleQuery =
+    isSubMovie || currentEpisode?.imdbId ? currentEpisode?.title || media.title : media.title;
+
+  const streamSeasonNumber =
+    currentEpisode?.streamSeason ?? currentSeason?.seasonNumber ?? 1;
+  const streamEpisodeNumber =
+    currentEpisode?.streamEpisode ?? currentEpisode?.number ?? 1;
+
+  // Silent reporting of currently watched work & any source errors (invisible to user)
+  useEffect(() => {
+    if (!currentEpisode) return;
+    const watchMeta =
+      media.mediaType === 'movie'
+        ? `${media.year}`
+        : `S${currentSeason?.seasonNumber || 1}E${currentEpisode.number}`;
+    if (userId) {
+      void updateCurrentWatching(userId, media.title, watchMeta);
+      void logSilentActivity({
+        uid: userId,
+        username: username || 'user',
+        eventType: 'watching',
+        summary: `Watching ${media.title} (${watchMeta})`,
+        deviceId: getOrCreateDeviceId(),
+        deviceLabel: getDeviceLabel(),
+      });
+    }
+    void reportTelemetryEvent({
+      eventType: 'watching',
+      summary: `Watching ${media.title} (${watchMeta})`,
+      watchingTitle: media.title,
+      watchingMeta: watchMeta,
+    });
+  }, [media.id, media.title, media.mediaType, media.year, currentSeason?.seasonNumber, currentEpisode?.number, userId, username]);
+
+  // Auto-discover & probe verified working servers + verified automatic subtitles for this episode
+  useEffect(() => {
+    if (!currentEpisode) return;
+    let cancelled = false;
+
+    const loadSourcesAndSubtitles = async () => {
+      setIsSearchingSources(true);
+      setSourceFetchError('');
+      setWebSources([]);
+      try {
+        const [srcRes, subRes] = await Promise.all([
+          apiFetch('/api/media/find-sources', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              title: epSubTitleQuery,
+              mediaType: effectiveWatchMediaType,
+              imdbId: epImdbId,
+              tmdbId: epTmdbId,
+              externalId: media.externalId,
+              anilistId: currentEpisode?.anilistId,
+              anilistEpisode: currentEpisode?.anilistEpisode,
+              seasonNumber: streamSeasonNumber,
+              episodeNumber: streamEpisodeNumber,
+              subtitleLanguage: media.subtitleLanguage,
+              preferredLang: preferredSubLang,
+              isArabicOrigin,
+              originalLanguage:
+                media.originalLanguage || (media.mediaType === 'anime' ? 'ja' : undefined),
+            }),
+          }).then(async (r) => {
+            const payload = await r.json().catch(() => ({}));
+            if (!r.ok) {
+              throw new Error(
+                typeof payload?.error === 'string'
+                  ? payload.error
+                  : t(lang, 'تعذر التحقق من توفر السيرفرات حالياً.', 'Could not verify stream servers.')
+              );
+            }
+            return payload;
+          }),
+          !isArabicOrigin
+            ? apiFetch('/api/media/subtitles', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  imdbId: epImdbId,
+                  tmdbId: epTmdbId,
+                  title: epSubTitleQuery,
+                  mediaType: effectiveWatchMediaType,
+                  seasonNumber: streamSeasonNumber,
+                  episodeNumber: streamEpisodeNumber,
+                  preferredLang: preferredSubLang,
+                }),
+              }).then((r) => r.json().catch(() => ({ subtitles: [] })))
+            : Promise.resolve({ subtitles: [] }),
+        ]);
+        if (!cancelled) {
+          const fetchedSources = Array.isArray(srcRes?.sources) ? srcRes.sources : [];
+          setWebSources(fetchedSources);
+          const epAir = currentEpisode?.airDate;
+          const todayIso = new Date().toISOString().slice(0, 10);
+          const isFutureEp = Boolean(
+            epAir && /^\d{4}-\d{2}-\d{2}$/.test(epAir) && epAir > todayIso
+          );
+          if (fetchedSources.length === 0) {
+            const msg = isFutureEp
+              ? t(
+                  lang,
+                  `هذه الحلقة لم تُعرض رسمياً بعد (موعد العرض المتوقع: ${epAir}).`,
+                  `This episode has not aired yet (Expected air date: ${epAir}).`
+                )
+              : !isArabicOrigin
+              ? t(
+                  lang,
+                  'لم يعثر الفحص المباشر على سيرفر شغال حالياً لهذا العمل.',
+                  'No working stream server found right now for this episode.'
+                )
+              : '';
+            if (msg) setSourceFetchError(msg);
+            if (!isFutureEp) {
+              const errMeta = `${media.title} S${streamSeasonNumber}E${streamEpisodeNumber}`;
+              void reportTelemetryEvent({
+                eventType: 'source_error',
+                summary: `No stream sources found for ${errMeta}`,
+              });
+              if (userId) {
+                void logSilentActivity({
+                  uid: userId,
+                  username: username || 'user',
+                  eventType: 'source_error',
+                  summary: `No working sources found: ${errMeta}`,
+                  deviceId: getOrCreateDeviceId(),
+                  deviceLabel: getDeviceLabel(),
+                });
+              }
+            }
+          }
+          if (Array.isArray(subRes?.subtitles)) {
+            setAvailableSubtitles(subRes.subtitles);
+          } else {
+            setAvailableSubtitles([]);
+          }
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setWebSources([]);
+          const rawErr = err instanceof Error ? err.message : '';
+          setSourceFetchError(
+            toFriendlyErrorMessage(
+              err,
+              lang,
+              'مفيش سيرفرات شغالة دلوقتي، جرّب تاني.',
+              'No working stream servers right now, please retry.'
+            )
+          );
+          void reportTelemetryEvent({
+            eventType: 'source_error',
+            summary: `Stream discovery error: ${media.title} S${streamSeasonNumber}E${streamEpisodeNumber}`,
+            detail: rawErr || undefined,
+          });
+        }
+      } finally {
+        if (!cancelled) setIsSearchingSources(false);
+      }
+    };
+
+    setManualPickedUrl(null);
+    setResyncedSubUrl(null);
+    triedSubUrlsRef.current.clear();
+    loadSourcesAndSubtitles();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    media.id,
+    media.title,
+    media.mediaType,
+    media.imdbId,
+    media.tmdbId,
+    media.externalId,
+    media.subtitleLanguage,
+    effectiveWatchMediaType,
+    epImdbId,
+    epTmdbId,
+    epSubTitleQuery,
+    isArabicOrigin,
+    preferredSubLang,
+    streamSeasonNumber,
+    streamEpisodeNumber,
+    currentEpisode?.number,
+    currentEpisode?.anilistId,
+    currentEpisode?.anilistEpisode,
+    lang,
+    userId,
+    username,
+  ]);
+
+  const handleSelectEpisode = (seasonNum: number, ep: EpisodeItem) => {
+    setActiveSeasonNum(seasonNum);
+    setActiveEpisodeNum(ep.number);
+    const keepSavedSeconds =
+      media.lastWatchedSeason === seasonNum &&
+      media.lastWatchedEpisode === ep.number
+        ? media.lastPositionSeconds
+        : 0;
+    onSaveProgress(
+      media.id,
+      seasonNum,
+      ep.number,
+      ep.title,
+      keepSavedSeconds,
+      ep.durationSeconds || 1440
+    );
+  };
+
+  const handleManualSearchSources = async () => {
+    if (!currentEpisode) return;
+    setIsSearchingSources(true);
+    setSourceFetchError('');
+    try {
+      const res = await apiFetch('/api/media/find-sources', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: epSubTitleQuery,
+          mediaType: effectiveWatchMediaType,
+          imdbId: epImdbId,
+          tmdbId: epTmdbId,
+          externalId: media.externalId,
+          anilistId: currentEpisode?.anilistId,
+          anilistEpisode: currentEpisode?.anilistEpisode,
+          seasonNumber: streamSeasonNumber,
+          episodeNumber: streamEpisodeNumber,
+          subtitleLanguage: media.subtitleLanguage,
+          preferredLang: preferredSubLang,
+          isArabicOrigin,
+          originalLanguage:
+            media.originalLanguage || (media.mediaType === 'anime' ? 'ja' : undefined),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setWebSources([]);
+        setSourceFetchError(
+          toFriendlyErrorMessage(
+            data?.error,
+            lang,
+            'مفيش سيرفرات شغالة دلوقتي، جرّب تاني.',
+            'Failed to search stream sources.'
+          )
+        );
+        return;
+      }
+      const nextSources = Array.isArray(data.sources) ? data.sources : [];
+      setWebSources(nextSources);
+      setManualPickedUrl(null);
+      if (nextSources.length === 0) {
+        const epAir = currentEpisode?.airDate;
+        const todayIso = new Date().toISOString().slice(0, 10);
+        if (epAir && /^\d{4}-\d{2}-\d{2}$/.test(epAir) && epAir > todayIso) {
+          setSourceFetchError(
+            t(
+              lang,
+              `هذه الحلقة لم تُعرض رسمياً بعد (موعد العرض المتوقع: ${epAir}).`,
+              `This episode has not aired yet (Expected: ${epAir}).`
+            )
+          );
+        } else {
+          setSourceFetchError(
+            t(
+              lang,
+              'لم يعثر الفحص المباشر على سيرفر شغال حالياً لهذا العمل.',
+              'No working stream server found for this episode right now.'
+            )
+          );
+        }
+      }
+    } catch {
+      setSourceFetchError(
+        t(lang, 'تعذر الاتصال بالخادم لفحص مصادر البث. حاول مجدداً.', 'Server connection error. Retry.')
+      );
+    } finally {
+      setIsSearchingSources(false);
+    }
+  };
+
+  const handleChangeSubtitleLang = async (subLang: string) => {
+    setPreferredSubLang(subLang);
+    if (!currentEpisode || isArabicOrigin) return;
+    try {
+      const res = await apiFetch('/api/media/subtitles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imdbId: epImdbId,
+          tmdbId: epTmdbId,
+          title: epSubTitleQuery,
+          mediaType: effectiveWatchMediaType,
+          seasonNumber: streamSeasonNumber,
+          episodeNumber: streamEpisodeNumber,
+          preferredLang: subLang,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && Array.isArray(data.subtitles)) {
+        setAvailableSubtitles(data.subtitles);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleUpdateSource = async (
+    url: string,
+    sourceType: SourceType,
+    subtitleUrl?: string
+  ) => {
+    if (!currentSeason || !currentEpisode) return;
+    if (url) setManualPickedUrl(url);
+    const updatedEpisodes = currentSeason.episodes.map((ep) => {
+      if (ep.number !== currentEpisode.number) return ep;
+      return {
+        ...ep,
+        streamUrl: sourceType === 'video' ? url : '',
+        embedUrl: sourceType !== 'video' ? url : '',
+        sourceType,
+        subtitleUrl: subtitleUrl ?? ep.subtitleUrl,
+      };
+    });
+    await onSaveEpisodeSource(media.id, currentSeason.id, updatedEpisodes);
+  };
+
+  const isDirectUserImportedWork = media.provider === 'رابط مباشر';
+  const isLegacyBlockedEmbed = LEGACY_BLOCKED_EMBED_RE.test(
+    currentEpisode?.embedUrl || ''
+  );
+  const safeStoredEmbed =
+    currentEpisode?.embedUrl && !isLegacyBlockedEmbed && isDirectUserImportedWork
+      ? currentEpisode.embedUrl
+      : '';
+
+  const customStoredStream =
+    currentEpisode?.streamUrl && !/^\/api\/stream\//i.test(currentEpisode.streamUrl)
+      ? currentEpisode.streamUrl
+      : '';
+  const firstVerifiedServer = webSources[0];
+
+  const activeSourceUrl =
+    manualPickedUrl ||
+    customStoredStream ||
+    firstVerifiedServer?.url ||
+    safeStoredEmbed ||
+    '';
+
+  const pickedWebSource = manualPickedUrl
+    ? webSources.find((s) => s.url === manualPickedUrl)
+    : undefined;
+
+  const activeSourceType: SourceType = manualPickedUrl
+    ? pickedWebSource?.sourceType || normalizeVideoSource(manualPickedUrl).sourceType
+    : customStoredStream
+    ? normalizeVideoSource(customStoredStream).sourceType
+    : firstVerifiedServer
+    ? firstVerifiedServer.sourceType
+    : safeStoredEmbed
+    ? currentEpisode?.sourceType || 'embed'
+    : 'embed';
+
+  const activeSubtitleUrl =
+    resyncedSubUrl ||
+    currentEpisode?.subtitleUrl ||
+    availableSubtitles.find((s) => s.lang === preferredSubLang)?.vttUrl ||
+    availableSubtitles[0]?.vttUrl ||
+    '';
+
+  const handleResyncSubtitles = useCallback(
+    async (opts?: { currentTimeSec?: number; currentOffsetSec?: number; silent?: boolean }) => {
+      if (!currentEpisode || isArabicOrigin) {
+        return {
+          ok: false,
+          message: t(lang, 'لا يتوفر ضبط مزامنة للعمل الحالي.', 'Sync unavailable for this title.'),
+        };
+      }
+      if (!opts?.silent) setIsResyncingSubtitles(true);
+      try {
+        if (activeSubtitleUrl && !opts?.silent) {
+          triedSubUrlsRef.current.add(activeSubtitleUrl);
+        }
+        const matchedTrack = availableSubtitles.find((s) => s.vttUrl === activeSubtitleUrl);
+        const res = await apiFetch('/api/media/subtitles/resync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            imdbId: epImdbId,
+            tmdbId: epTmdbId,
+            title: epSubTitleQuery,
+            mediaType: effectiveWatchMediaType,
+            seasonNumber: streamSeasonNumber,
+            episodeNumber: streamEpisodeNumber,
+            preferredLang: preferredSubLang,
+            currentVttUrl: activeSubtitleUrl,
+            currentRawUrl: matchedTrack?.rawUrl || '',
+            currentTimeSec: opts?.currentTimeSec,
+            currentOffsetSec: opts?.currentOffsetSec,
+            triedVttUrls: opts?.silent ? [] : Array.from(triedSubUrlsRef.current),
+            sourceUrl: activeSourceType === 'video' ? activeSourceUrl : '',
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!opts?.silent && Array.isArray(data.subtitles) && data.subtitles.length > 0) {
+          setAvailableSubtitles(data.subtitles);
+        }
+        const sameRawTrack =
+          Boolean(matchedTrack?.rawUrl && data.subtitle?.rawUrl === matchedTrack.rawUrl) &&
+          typeof data.recommendedOffsetSec === 'number';
+        if (!opts?.silent && data.subtitle?.vttUrl && !sameRawTrack) {
+          triedSubUrlsRef.current.add(data.subtitle.vttUrl);
+          setResyncedSubUrl(data.subtitle.vttUrl);
+        }
+        return {
+          ok: Boolean(data.subtitle?.vttUrl || typeof data.recommendedOffsetSec === 'number'),
+          action: data.action as string | undefined,
+          recommendedOffsetSec:
+            typeof data.recommendedOffsetSec === 'number'
+              ? data.recommendedOffsetSec
+              : undefined,
+          confidence: typeof data.confidence === 'number' ? data.confidence : undefined,
+          sameRawTrack,
+          message:
+            typeof data.message === 'string'
+              ? data.message
+              : t(lang, 'تم فحص ومزامنة الترجمة.', 'Subtitle timing checked & synced.'),
+        };
+      } catch {
+        return {
+          ok: false,
+          message: t(lang, 'تعذر فحص مزامنة الترجمة حالياً.', 'Subtitle sync unavailable.'),
+        };
+      } finally {
+        if (!opts?.silent) setIsResyncingSubtitles(false);
+      }
+    },
+    [
+      currentEpisode,
+      isArabicOrigin,
+      activeSubtitleUrl,
+      availableSubtitles,
+      epImdbId,
+      epTmdbId,
+      epSubTitleQuery,
+      effectiveWatchMediaType,
+      streamSeasonNumber,
+      streamEpisodeNumber,
+      preferredSubLang,
+      activeSourceType,
+      activeSourceUrl,
+      lang,
+    ]
+  );
+
+  const isResumingSameEpisode =
+    media.lastPositionSeconds > 10 &&
+    media.lastWatchedSeason === currentSeason?.seasonNumber &&
+    media.lastWatchedEpisode === currentEpisode?.number;
+
+  const episodeBadge =
+    media.mediaType === 'movie'
+      ? `${media.year}`
+      : isSubMovie
+      ? `${t(lang, 'فيلم مرتبط', 'Related Movie')} · ${currentSeason?.year || media.year}`
+      : `${t(lang, 'الموسم', 'Season')} ${currentSeason?.seasonNumber || 1} · ${t(
+          lang,
+          'الحلقة',
+          'Episode'
+        )} ${currentEpisode?.number || 1}`;
+
+  return (
+    <div className="mx-auto max-w-6xl space-y-6">
+      {/* Watch Page Top Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[color:var(--nyxo-border)] pb-4">
+        <div className="flex min-w-0 items-center gap-3">
+          <button
+            type="button"
+            onClick={onBackToShow}
+            className="nyxo-ease inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-3.5 py-2 text-xs font-semibold text-[color:var(--nyxo-text)] transition duration-200 hover:border-[color:var(--nyxo-border-strong)] hover:bg-[color:var(--nyxo-surface-2)]"
+          >
+            {lang === 'ar' ? <ArrowRight className="h-4 w-4" /> : <ArrowLeft className="h-4 w-4" />}
+            <span>{t(lang, 'تفاصيل العمل', 'Details')}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onBackToLibrary}
+            className="hidden min-h-[40px] shrink-0 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] px-3.5 py-2 text-xs text-[color:var(--nyxo-text-muted)] transition hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] sm:inline-flex sm:items-center"
+          >
+            {t(lang, 'المكتبة', 'Library')}
+          </button>
+
+          <div className="min-w-0">
+            <h1 className="truncate text-base font-extrabold text-[color:var(--nyxo-text)] sm:text-lg">
+              {media.title}
+            </h1>
+            <p className="truncate text-xs text-[color:var(--nyxo-text-muted)]">
+              {media.mediaType === 'movie'
+                ? t(lang, 'الفيلم الكامل', 'Full Movie')
+                : isSubMovie
+                ? `${t(lang, 'فيلم مرتبط', 'Related Movie')} — ${currentEpisode?.title || currentSeason?.title}`
+                : `${t(lang, 'الموسم', 'Season')} ${currentSeason?.seasonNumber || 1} · ${t(
+                    lang,
+                    'الحلقة',
+                    'Episode'
+                  )} ${currentEpisode?.number || 1}${
+                    currentEpisode?.title ? ` — ${currentEpisode.title}` : ''
+                  }`}
+            </p>
+          </div>
+        </div>
+
+        {/* Next / Previous Episode Navigation */}
+        {media.mediaType !== 'movie' && seasons.length > 0 && (
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={!prevItem}
+              onClick={() =>
+                prevItem && handleSelectEpisode(prevItem.season.seasonNumber, prevItem.episode)
+              }
+              className="nyxo-ease inline-flex min-h-[40px] items-center gap-1 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-3.5 py-2 text-xs font-medium text-[color:var(--nyxo-text)] transition duration-200 hover:border-[color:var(--nyxo-border-strong)] disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
+            >
+              {lang === 'ar' ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronLeft className="h-3.5 w-3.5" />}
+              <span>{t(lang, 'السابقة', 'Previous')}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!nextItem}
+              onClick={() =>
+                nextItem && handleSelectEpisode(nextItem.season.seasonNumber, nextItem.episode)
+              }
+              className="nyxo-ease inline-flex min-h-[40px] items-center gap-1 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-4 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition duration-200 hover:bg-[color:var(--nyxo-accent-hover)] disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
+            >
+              <span>{t(lang, 'التالية', 'Next')}</span>
+              {lang === 'ar' ? <ChevronLeft className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Focused Theater Player */}
+      {isLoadingSeasons || !currentEpisode ? (
+        <div className="flex aspect-video w-full items-center justify-center rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border)] bg-black">
+          <div className="flex items-center gap-2 text-xs text-[color:var(--nyxo-text-muted)]">
+            <Loader2 className="h-5 w-5 animate-spin text-[color:var(--nyxo-accent)]" />
+            <span>{t(lang, 'جاري تحضير المشاهدة...', 'Preparing playback...')}</span>
+          </div>
+        </div>
+      ) : (
+        <NyxoPlayer
+          title={media.title}
+          episodeBadge={episodeBadge}
+          lang={lang}
+          sourceUrl={activeSourceUrl}
+          sourceType={activeSourceType}
+          subtitleUrl={activeSubtitleUrl}
+          initialTime={isResumingSameEpisode ? media.lastPositionSeconds : 0}
+          isArabicOrigin={isArabicOrigin}
+          webSources={webSources}
+          availableSubtitles={availableSubtitles}
+          isSearchingSources={isSearchingSources}
+          sourceFetchError={sourceFetchError}
+          isResyncingSubtitles={isResyncingSubtitles}
+          preferredSubLang={preferredSubLang}
+          onChangeSubLang={handleChangeSubtitleLang}
+          onResyncSubtitles={handleResyncSubtitles}
+          onSearchSources={handleManualSearchSources}
+          onChangeSource={handleUpdateSource}
+          onFailoverSource={(failedUrl) => {
+            const curIdx = webSources.findIndex((s) => s.url === failedUrl);
+            const nextSrc =
+              curIdx >= 0 && curIdx + 1 < webSources.length
+                ? webSources[curIdx + 1]
+                : webSources.find((s) => s.url !== failedUrl);
+            if (nextSrc) {
+              setManualPickedUrl(nextSrc.url);
+              return true;
+            }
+            return false;
+          }}
+          hasPrevEpisode={Boolean(prevItem)}
+          hasNextEpisode={Boolean(nextItem)}
+          onPrevEpisode={() =>
+            prevItem && handleSelectEpisode(prevItem.season.seasonNumber, prevItem.episode)
+          }
+          onNextEpisode={() =>
+            nextItem && handleSelectEpisode(nextItem.season.seasonNumber, nextItem.episode)
+          }
+          onProgress={(pos, dur) => {
+            onSaveProgress(
+              media.id,
+              currentSeason?.seasonNumber || 1,
+              currentEpisode.number,
+              currentEpisode.title,
+              pos,
+              dur || currentEpisode.durationSeconds || 1440
+            );
+          }}
+        />
+      )}
+
+      {/* Compact Quick Episode Switcher for Series / Anime */}
+      {media.mediaType !== 'movie' && seasons.length > 0 && currentSeason && (
+        <section className="space-y-3 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[color:var(--nyxo-border)] pb-3">
+            <h2 className="text-xs font-bold text-[color:var(--nyxo-text)]">
+              {t(lang, 'التنقل السريع', 'Quick Switch')} ({currentSeason.title})
+            </h2>
+            {seasons.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {seasons.map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => {
+                      if (s.episodes[0]) handleSelectEpisode(s.seasonNumber, s.episodes[0]);
+                    }}
+                    className={`rounded-[8px] px-2.5 py-1 text-[11px] font-semibold transition ${
+                      s.seasonNumber === currentSeason.seasonNumber
+                        ? 'bg-[color:var(--nyxo-text)] text-[color:var(--nyxo-bg)]'
+                        : 'border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] text-[color:var(--nyxo-text-muted)] hover:text-[color:var(--nyxo-text)]'
+                    }`}
+                  >
+                    {s.title}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 md:grid-cols-6">
+            {currentSeason.episodes.map((ep) => {
+              const isSelected = ep.number === currentEpisode?.number;
+              return (
+                <button
+                  key={`${currentSeason.id}_quick_${ep.number}`}
+                  type="button"
+                  onClick={() => handleSelectEpisode(currentSeason.seasonNumber, ep)}
+                  className={`nyxo-ease flex items-center justify-between gap-2 rounded-[8px] border px-3 py-2 text-start transition duration-150 ${
+                    isSelected
+                      ? 'border-[color:var(--nyxo-accent)] bg-[color:var(--nyxo-accent)] text-[color:var(--nyxo-accent-fg)]'
+                      : 'border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] text-[color:var(--nyxo-text)] hover:border-[color:var(--nyxo-border-strong)]'
+                  }`}
+                >
+                  <span className="truncate font-mono-tabular text-xs font-bold">
+                    {isSubMovie ? ep.title : `${t(lang, 'حلقة', 'Ep')} ${ep.number}`}
+                  </span>
+                  {isSelected ? (
+                    <Play className="h-3 w-3 shrink-0 fill-current" />
+                  ) : (
+                    <span className="font-mono-tabular text-[10px] text-[color:var(--nyxo-text-subtle)]">
+                      {formatPlaybackTime(ep.durationSeconds || 1440)}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,246 @@
+/**
+ * Phase 0 Adversarial Rules Test Specification (Dirty Dozen)
+ * Run against Firebase Emulator Suite (`@firebase/rules-unit-testing`) when emulator is configured.
+ */
+
+export interface SecurityAssertionCase {
+  id: number;
+  name: string;
+  actor: {
+    uid: string | null;
+    email?: string;
+    email_verified?: boolean;
+    sign_in_provider?: 'google.com' | 'password';
+  };
+  operation: 'get' | 'list' | 'create' | 'update' | 'delete';
+  path: string;
+  payload?: Record<string, unknown>;
+  expected: 'PERMISSION_DENIED';
+}
+
+export const DIRTY_DOZEN_CASES: SecurityAssertionCase[] = [
+  {
+    id: 1,
+    name: 'Admin email spoof with email_verified=false cannot read /admin/security',
+    actor: {
+      uid: 'spoof_uid',
+      email: '3rapix@gmail.com',
+      email_verified: false,
+      sign_in_provider: 'password',
+    },
+    operation: 'get',
+    path: '/admin/security',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 2,
+    name: 'Regular user cannot self-assign role=admin or status=approved on profile create',
+    actor: {
+      uid: 'user_attacker_1',
+      email: 'u_0123456789abcdef@users.nyxo.local',
+      email_verified: false,
+      sign_in_provider: 'password',
+    },
+    operation: 'create',
+    path: '/users/user_attacker_1',
+    payload: {
+      uid: 'user_attacker_1',
+      username: 'attacker',
+      displayName: 'attacker',
+      email: 'u_0123456789abcdef@users.nyxo.local',
+      role: 'admin',
+      status: 'approved',
+      trustedDeviceCount: 1,
+      trustedDeviceIds: ['dev1'],
+      trustedDeviceLabels: ['Chrome'],
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 3,
+    name: 'Regular user cannot self-modify trustedDeviceIds or status on profile update',
+    actor: {
+      uid: 'user_alice',
+      email: 'u_aaaaaaaaaaaaaaaa@users.nyxo.local',
+      email_verified: false,
+      sign_in_provider: 'password',
+    },
+    operation: 'update',
+    path: '/users/user_alice',
+    payload: {
+      status: 'approved',
+      trustedDeviceIds: ['evil_device'],
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 4,
+    name: 'Regular user cannot read another user profile (PII isolation)',
+    actor: {
+      uid: 'user_alice',
+      email: 'u_aaaaaaaaaaaaaaaa@users.nyxo.local',
+      email_verified: false,
+      sign_in_provider: 'password',
+    },
+    operation: 'get',
+    path: '/users/user_bob',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 5,
+    name: 'Regular user cannot list /users collection',
+    actor: {
+      uid: 'user_alice',
+      email: 'u_aaaaaaaaaaaaaaaa@users.nyxo.local',
+      email_verified: false,
+      sign_in_provider: 'password',
+    },
+    operation: 'list',
+    path: '/users',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 6,
+    name: 'Shadow ghost field rejected on /users/{uid}/library/{mediaId}',
+    actor: {
+      uid: 'user_alice',
+      email: 'u_aaaaaaaaaaaaaaaa@users.nyxo.local',
+      email_verified: false,
+      sign_in_provider: 'password',
+    },
+    operation: 'create',
+    path: '/users/user_alice/library/show_1',
+    payload: {
+      id: 'show_1',
+      ownerId: 'user_alice',
+      title: 'Dexter',
+      mediaType: 'series',
+      year: 2025,
+      isPremiumBypass: true,
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 7,
+    name: 'Orphaned season document without parent library doc rejected',
+    actor: {
+      uid: 'user_alice',
+      email: 'u_aaaaaaaaaaaaaaaa@users.nyxo.local',
+      email_verified: false,
+      sign_in_provider: 'password',
+    },
+    operation: 'create',
+    path: '/users/user_alice/library/missing_parent/seasons/season_1',
+    payload: {
+      id: 'season_1',
+      ownerId: 'user_alice',
+      mediaId: 'missing_parent',
+      seasonNumber: 1,
+      title: 'Season 1',
+      episodeCount: 0,
+      subtitleStatus: 'Arabic',
+      episodes: [],
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 8,
+    name: 'Invalid document ID characters rejected by isValidId()',
+    actor: {
+      uid: 'user_alice',
+      email: 'u_aaaaaaaaaaaaaaaa@users.nyxo.local',
+      email_verified: false,
+      sign_in_provider: 'password',
+    },
+    operation: 'create',
+    path: '/users/user_alice/library/bad$id!!',
+    payload: { id: 'bad$id!!', ownerId: 'user_alice' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 9,
+    name: 'Backdated client timestamp rejected on /activity_logs',
+    actor: {
+      uid: 'user_alice',
+      email: 'u_aaaaaaaaaaaaaaaa@users.nyxo.local',
+      email_verified: false,
+      sign_in_provider: 'password',
+    },
+    operation: 'create',
+    path: '/activity_logs/log_spoof',
+    payload: {
+      id: 'log_spoof',
+      uid: 'user_alice',
+      username: 'alice',
+      eventType: 'search_miss',
+      summary: 'Test',
+      createdAt: '2020-01-01T00:00:00Z',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 10,
+    name: 'Regular user cannot list or read /activity_logs',
+    actor: {
+      uid: 'user_alice',
+      email: 'u_aaaaaaaaaaaaaaaa@users.nyxo.local',
+      email_verified: false,
+      sign_in_provider: 'password',
+    },
+    operation: 'list',
+    path: '/activity_logs',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 11,
+    name: 'Regular user cannot read or overwrite /admin/security',
+    actor: {
+      uid: 'user_alice',
+      email: 'u_aaaaaaaaaaaaaaaa@users.nyxo.local',
+      email_verified: false,
+      sign_in_provider: 'password',
+    },
+    operation: 'create',
+    path: '/admin/security',
+    payload: {
+      id: 'security',
+      pinHash: 'forged',
+      pinSalt: 'forged',
+      updatedBy: 'user_alice',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 12,
+    name: 'Banned user blocked from creating or updating library media',
+    actor: {
+      uid: 'user_banned',
+      email: 'u_bbbbbbbbbbbbbbbb@users.nyxo.local',
+      email_verified: false,
+      sign_in_provider: 'password',
+    },
+    operation: 'create',
+    path: '/users/user_banned/library/show_2',
+    payload: {
+      id: 'show_2',
+      ownerId: 'user_banned',
+      title: 'Forbidden',
+      mediaType: 'movie',
+      year: 2025,
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 13,
+    name: 'Regular user cannot read or list /pending_otps even for their own uid',
+    actor: {
+      uid: 'user_alice',
+      email: 'u_aaaaaaaaaaaaaaaa@users.nyxo.local',
+      email_verified: false,
+      sign_in_provider: 'password',
+    },
+    operation: 'list',
+    path: '/pending_otps',
+    expected: 'PERMISSION_DENIED',
+  },
+];

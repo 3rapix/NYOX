@@ -1,0 +1,107 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-sans: 'Cairo', 'Outfit', system-ui, -apple-system, sans-serif;
+    --font-display: 'Outfit', 'Cairo', system-ui, sans-serif;
+    --font-welcome: 'Syne', 'Cairo', system-ui, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+
+    /* Pure Monochrome Black & White Theme */
+    --nyxo-bg: #000000;
+    --nyxo-surface: #0a0a0a;
+    --nyxo-surface-2: #141414;
+    --nyxo-surface-hover: #1f1f1f;
+    --nyxo-border: rgba(255, 255, 255, 0.12);
+    --nyxo-border-strong: rgba(255, 255, 255, 0.26);
+    --nyxo-text: #ffffff;
+    --nyxo-text-muted: #a3a3a3;
+    --nyxo-text-subtle: #737373;
+    --nyxo-accent: #ffffff;
+    --nyxo-accent-hover: #e5e5e5;
+    --nyxo-accent-fg: #000000;
+    --nyxo-accent-soft: rgba(255, 255, 255, 0.12);
+    --nyxo-radius-card: 16px;
+    --nyxo-radius-control: 10px;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--nyxo-bg);
+    color: var(--nyxo-text);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--nyxo-bg);
+    color: var(--nyxo-text);
+    line-height: 1.6;
+  }
+
+  ::selection {
+    background-color: var(--nyxo-accent);
+    color: var(--nyxo-accent-fg);
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible {
+    outline: 2px solid var(--nyxo-accent);
+    outline-offset: 2px;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-welcome {
+  font-family: var(--font-welcome);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+.nyxo-ease {
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--nyxo-bg);
+}
+
+::-webkit-scrollbar-thumb {
+  background: #27272a;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3f3f46;
+}
