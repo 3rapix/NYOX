@@ -1,21 +1,21 @@
 {
-  "name": "react-example",
+  "name": "nyxo",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "NYXO smart streaming platform for movies, series, anime, and cartoons with progress tracking and synchronized watch parties.",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
-    "start": "node server.ts",
+    "start": "tsx server.ts",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
     "test": "vitest run"
   },
   "dependencies": {
     "@google/genai": "^3.3.0",
     "@tailwindcss/vite": "^4.3.3",
-    "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
@@ -25,8 +25,7 @@
     "motion": "^12.23.24",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
-    "vite": "^8.3.0",
-    "ws": "^8.23.0"
+    "vite": "^8.3.0"
   },
   "devDependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",

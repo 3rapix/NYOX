@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   AlertCircle,
+  ChevronDown,
   Film,
   Globe,
   Info,
@@ -14,6 +15,7 @@ import {
   Star,
   Trash2,
   Tv,
+  User as UserIcon,
   X,
 } from 'lucide-react';
 import {
@@ -131,6 +133,9 @@ export default function App() {
   const [isLoadingSeasons, setIsLoadingSeasons] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [pendingImport, setPendingImport] = useState<{ url: string; title: string } | null>(null);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [signOutConfirmOpen, setSignOutConfirmOpen] = useState(false);
+  const accountMenuRef = useRef<HTMLDivElement | null>(null);
 
   // Keep <html lang dir> synchronized
   useEffect(() => {
@@ -286,6 +291,8 @@ export default function App() {
   );
 
   const handleSignOut = useCallback(async () => {
+    setAccountMenuOpen(false);
+    setSignOutConfirmOpen(false);
     try {
       await apiFetch('/api/auth/logout', { method: 'POST' });
     } catch {
@@ -348,6 +355,32 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [contextMenu]);
+
+  // Close account dropdown menu on outside click or Escape, and close sign-out confirm on Escape
+  useEffect(() => {
+    if (!accountMenuOpen && !signOutConfirmOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        accountMenuOpen &&
+        accountMenuRef.current &&
+        !accountMenuRef.current.contains(e.target as Node)
+      ) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setAccountMenuOpen(false);
+        setSignOutConfirmOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [accountMenuOpen, signOutConfirmOpen]);
 
   // Subscribe to user's Firestore library (ONLY when server + device verified)
   useEffect(() => {
@@ -912,15 +945,75 @@ export default function App() {
               <span className="hidden sm:inline">{t(lang, 'إضافة محتوى', 'Add Content')}</span>
             </button>
 
-            <button
-              type="button"
-              onClick={handleSignOut}
-              title={`${t(lang, 'تسجيل الخروج', 'Sign Out')} (${displayUsername})`}
-              className="nyxo-ease inline-flex min-h-[40px] shrink-0 items-center gap-2 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-3 py-2 text-xs text-[color:var(--nyxo-text-muted)] transition duration-200 hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] whitespace-nowrap"
-            >
-              <LogOut className="h-3.5 w-3.5" />
-              <span className="hidden max-w-[100px] truncate sm:inline">{displayUsername}</span>
-            </button>
+            <div className="relative" ref={accountMenuRef}>
+              <button
+                type="button"
+                onClick={() => setAccountMenuOpen((prev) => !prev)}
+                aria-haspopup="menu"
+                aria-expanded={accountMenuOpen}
+                aria-label={`${t(lang, 'حساب', 'Account')}: ${displayUsername}`}
+                className="nyxo-ease inline-flex min-h-[40px] shrink-0 items-center gap-2 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-3 py-2 text-xs text-[color:var(--nyxo-text-muted)] transition duration-200 hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] whitespace-nowrap"
+              >
+                <UserIcon className="h-3.5 w-3.5" />
+                <span className="hidden max-w-[100px] truncate sm:inline">{displayUsername}</span>
+                <ChevronDown
+                  className={`h-3 w-3 opacity-70 transition-transform duration-150 ${
+                    accountMenuOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {accountMenuOpen && (
+                <div
+                  role="menu"
+                  className={`absolute top-full z-50 mt-2 w-56 overflow-hidden rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-1.5 shadow-2xl ${
+                    lang === 'ar' ? 'left-0' : 'right-0'
+                  }`}
+                >
+                  <div className="border-b border-[color:var(--nyxo-border)] px-3 py-2.5">
+                    <p className="text-[11px] font-medium text-[color:var(--nyxo-text-subtle)]">
+                      {t(lang, 'الحساب', 'Account')}
+                    </p>
+                    <p className="truncate text-xs font-bold text-[color:var(--nyxo-text)]">
+                      {displayUsername}
+                    </p>
+                  </div>
+
+                  <div className="py-1">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        handleChangeLang(lang === 'ar' ? 'en' : 'ar');
+                        setAccountMenuOpen(false);
+                      }}
+                      className="flex w-full items-center justify-between rounded-[var(--nyxo-radius-control)] px-3 py-2 text-xs font-medium text-[color:var(--nyxo-text-muted)] transition hover:bg-[color:var(--nyxo-surface-2)] hover:text-[color:var(--nyxo-text)]"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <Globe className="h-3.5 w-3.5" />
+                        <span>{t(lang, 'اللغة', 'Language')}</span>
+                      </span>
+                      <span className="rounded border border-[color:var(--nyxo-border)] px-1.5 py-0.5 text-[10px] font-semibold">
+                        {lang === 'ar' ? 'EN' : 'عربي'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        setSignOutConfirmOpen(true);
+                      }}
+                      className="mt-0.5 flex w-full items-center gap-2 rounded-[var(--nyxo-radius-control)] px-3 py-2 text-xs font-semibold text-red-300 transition hover:bg-red-500/15 hover:text-red-200"
+                    >
+                      <LogOut className="h-3.5 w-3.5" />
+                      <span>{t(lang, 'تسجيل الخروج', 'Sign out')}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </header>
@@ -1118,17 +1211,15 @@ export default function App() {
                       }`}
                     >
                       <span>{tab.label}</span>
-                      {typeCounts[tab.id] > 0 && (
-                        <span
-                          className={`font-mono-tabular text-[11px] ${
-                            filterType === tab.id
-                              ? 'text-neutral-600'
-                              : 'text-[color:var(--nyxo-text-subtle)]'
-                          }`}
-                        >
-                          {typeCounts[tab.id]}
-                        </span>
-                      )}
+                      <span
+                        className={`font-mono-tabular text-[11px] ${
+                          filterType === tab.id
+                            ? 'text-neutral-600'
+                            : 'text-[color:var(--nyxo-text-subtle)]'
+                        }`}
+                      >
+                        {typeCounts[tab.id]}
+                      </span>
                     </button>
                   ))}
                 </div>
@@ -1184,7 +1275,9 @@ export default function App() {
                 </div>
                 <div className="max-w-md space-y-2">
                   <h2 className="text-lg font-bold text-[color:var(--nyxo-text)]">
-                    {t(lang, 'تعذر تحميل المكتبة', 'Could not load library')}
+                    {activeSection === 'continue'
+                      ? t(lang, 'تعذر تحميل متابعة المشاهدة', 'Could not load Continue Watching')
+                      : t(lang, 'تعذر تحميل المكتبة', 'Could not load library')}
                   </h2>
                   <p className="text-xs leading-relaxed text-[color:var(--nyxo-text-muted)]">
                     {libraryError.code === 'permission-denied' && !user?.emailVerified
@@ -1199,10 +1292,11 @@ export default function App() {
                           'تم رفض صلاحية الوصول إلى المكتبة. اضغط إعادة المحاولة لتحديث الجلسة.',
                           'Access to your library was denied. Click Retry to refresh your session.'
                         )
-                      : t(
+                      : libraryError.message ||
+                        t(
                           lang,
-                          'حدث خطأ أثناء تحميل بيانات المكتبة. حاول مرة أخرى.',
-                          'An error occurred while loading your library. Please try again.'
+                          'حدث خطأ أثناء تحميل البيانات. حاول مرة أخرى.',
+                          'An error occurred while loading your data. Please try again.'
                         )}
                   </p>
                   <p className="font-mono-tabular text-[11px] text-red-200/90" dir="ltr">
@@ -1219,41 +1313,59 @@ export default function App() {
                   <span>{t(lang, 'إعادة المحاولة', 'Retry')}</span>
                 </button>
               </div>
-            ) : filteredLibrary.length === 0 ? (
-              <div className="flex flex-col items-center justify-center gap-4 rounded-[22px] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-6 py-20 text-center">
-                <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)] text-[color:var(--nyxo-text)]">
-                  {activeSection === 'continue' ? (
-                    <Tv className="h-6 w-6" />
-                  ) : (
-                    <Film className="h-6 w-6" />
+            ) : filteredLibrary.length === 0 ? (() => {
+              const hasActiveFilterOrSearch =
+                filterType !== 'all' || searchQuery.trim().length > 0;
+              return (
+                <div className="flex flex-col items-center justify-center gap-4 rounded-[22px] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-6 py-20 text-center">
+                  <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)] text-[color:var(--nyxo-text)]">
+                    {activeSection === 'continue' ? (
+                      <Tv className="h-6 w-6" />
+                    ) : (
+                      <Film className="h-6 w-6" />
+                    )}
+                  </div>
+                  <div className="max-w-md space-y-1.5">
+                    <h2 className="text-lg font-bold text-[color:var(--nyxo-text)]">
+                      {hasActiveFilterOrSearch
+                        ? t(lang, 'لا توجد نتائج', 'No results')
+                        : activeSection === 'continue'
+                        ? t(lang, 'لسه مفيش حاجة بدأتها', 'Nothing in progress yet')
+                        : t(lang, 'مكتبتك فارغة حالياً', 'Your library is empty')}
+                    </h2>
+                    <p className="text-xs leading-relaxed text-[color:var(--nyxo-text-muted)]">
+                      {hasActiveFilterOrSearch
+                        ? t(
+                            lang,
+                            'جرّب تغيير التصنيف أو البحث باسم آخر.',
+                            'Try switching filters or searching another title.'
+                          )
+                        : activeSection === 'continue'
+                        ? t(
+                            lang,
+                            'ابدأ بمشاهدة أي عمل من مكتبتك وسيظهر هنا لتكمل من نفس النقطة.',
+                            'Start watching any title from your library and it will appear here so you can resume.'
+                          )
+                        : t(
+                            lang,
+                            'اضغط على زر "إضافة محتوى" واكتب اسم أي فيلم أو مسلسل أو أنمي أو كرتون ليتم جلبه وترتيبه في مكتبتك.',
+                            'Click "Add Content" and search for any movie, series, anime, or cartoon to add it to your library.'
+                          )}
+                    </p>
+                  </div>
+                  {!hasActiveFilterOrSearch && activeSection === 'library' && (
+                    <button
+                      type="button"
+                      onClick={() => setIsAddModalOpen(true)}
+                      className="nyxo-ease inline-flex min-h-[42px] items-center gap-2 rounded-full bg-[color:var(--nyxo-accent)] px-6 py-2.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition duration-200 hover:bg-[color:var(--nyxo-accent-hover)]"
+                    >
+                      <Plus className="h-4 w-4" />
+                      <span>{t(lang, 'إضافة محتوى الآن', 'Add Content Now')}</span>
+                    </button>
                   )}
                 </div>
-                <div className="max-w-md space-y-1.5">
-                  <h2 className="text-lg font-bold text-[color:var(--nyxo-text)]">
-                    {library.length === 0
-                      ? t(lang, 'مكتبتك فارغة حالياً', 'Your library is empty')
-                      : t(lang, 'لا توجد نتائج مطابقة للبحث', 'No matching results')}
-                  </h2>
-                  <p className="text-xs leading-relaxed text-[color:var(--nyxo-text-muted)]">
-                    {library.length === 0
-                      ? t(
-                          lang,
-                          'اضغط على زر "إضافة محتوى" واكتب اسم أي فيلم أو مسلسل أو أنمي أو كرتون ليتم جلبه وترتيبه في مكتبتك.',
-                          'Click "Add Content" and search for any movie, series, anime, or cartoon to add it to your library.'
-                        )
-                      : t(lang, 'جرّب تغيير التصنيف أو البحث باسم آخر.', 'Try switching filters or searching another title.')}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setIsAddModalOpen(true)}
-                  className="nyxo-ease inline-flex min-h-[42px] items-center gap-2 rounded-full bg-[color:var(--nyxo-accent)] px-6 py-2.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition duration-200 hover:bg-[color:var(--nyxo-accent-hover)]"
-                >
-                  <Plus className="h-4 w-4" />
-                  <span>{t(lang, 'إضافة محتوى الآن', 'Add Content Now')}</span>
-                </button>
-              </div>
-            ) : (
+              );
+            })() : (
               <div className="grid grid-cols-2 gap-x-5 gap-y-8 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
                 {filteredLibrary.map((item) => {
                   const pct =
@@ -1427,6 +1539,53 @@ export default function App() {
         onAttachToEpisode={handleAttachImportedStream}
         onCreateNewCard={handleCreateNewCardFromImport}
       />
+
+      {signOutConfirmOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="signout-dialog-title"
+          onClick={() => setSignOutConfirmOpen(false)}
+        >
+          <div
+            className="w-full max-w-sm rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3
+              id="signout-dialog-title"
+              className="text-base font-bold text-[color:var(--nyxo-text)]"
+            >
+              {t(lang, 'تسجيل الخروج من NYXO؟', 'Sign out of NYXO?')}
+            </h3>
+            <p className="mt-2 text-xs leading-relaxed text-[color:var(--nyxo-text-muted)]">
+              {t(
+                lang,
+                `سيتم إنهاء الجلسة الحالية للحساب (${displayUsername}).`,
+                `This will end the current session for ${displayUsername}.`
+              )}
+            </p>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setSignOutConfirmOpen(false)}
+                className="min-h-[38px] rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface-2)] px-4 py-2 text-xs font-semibold text-[color:var(--nyxo-text-muted)] transition hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)]"
+              >
+                {t(lang, 'إلغاء', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void handleSignOut();
+                }}
+                className="min-h-[38px] rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-4 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)]"
+              >
+                {t(lang, 'تسجيل الخروج', 'Sign out')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import { ArrowLeft, ArrowRight, Globe } from 'lucide-react';
-import type { AppLang } from '../lib/i18n';
+import { t, type AppLang } from '../lib/i18n';
 
 interface WelcomeScreenProps {
   lang: AppLang;
@@ -64,10 +64,12 @@ export function WelcomeScreen({ lang, onChangeLang, onNext }: WelcomeScreenProps
       {/* Transparent Center Content over Cat Image */}
       <div className="relative z-10 w-full max-w-2xl bg-transparent p-6 text-center sm:p-10">
         <h1
-          dir="ltr"
-          className="font-welcome text-4xl font-extrabold tracking-tight text-white lowercase [text-shadow:0_4px_24px_rgba(0,0,0,0.95)] sm:text-6xl"
+          dir={lang === 'ar' ? 'rtl' : 'ltr'}
+          className={`font-welcome text-4xl font-extrabold tracking-tight text-white [text-shadow:0_4px_24px_rgba(0,0,0,0.95)] sm:text-6xl ${
+            lang === 'en' ? 'lowercase' : ''
+          }`}
         >
-          welcome to nyxo
+          {t(lang, 'أهلاً بك في NYXO', 'welcome to nyxo')}
         </h1>
 
         <p
@@ -83,7 +85,7 @@ export function WelcomeScreen({ lang, onChangeLang, onNext }: WelcomeScreenProps
             onClick={onNext}
             className="nyxo-ease inline-flex min-h-[48px] min-w-[180px] items-center justify-center gap-2.5 rounded-[var(--nyxo-radius-control)] bg-white px-8 py-3 text-sm font-extrabold text-black shadow-2xl transition duration-200 hover:bg-neutral-200"
           >
-            <span>Next</span>
+            <span>{t(lang, 'التالي', 'Next')}</span>
             {lang === 'ar' ? (
               <ArrowLeft className="h-4 w-4" />
             ) : (

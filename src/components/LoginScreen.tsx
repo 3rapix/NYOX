@@ -126,6 +126,7 @@ export function LoginScreen({
   const [pendingOtp, setPendingOtp] = useState<PendingOtpState | null>(null);
   const [otpCode, setOtpCode] = useState('');
   const [secondsLeft, setSecondsLeft] = useState(0);
+  const [otpResentNotice, setOtpResentNotice] = useState('');
 
   // Admin Google + PIN step
   const [adminUser, setAdminUser] = useState<User | null>(null);
@@ -256,6 +257,7 @@ export function LoginScreen({
       });
 
       setOtpCode('');
+      setOtpResentNotice('');
       setPendingOtp({
         challengeId: data.challengeId,
         username: data.username || cleanUser,
@@ -319,6 +321,7 @@ export function LoginScreen({
           });
         }
         setOtpCode('');
+        setOtpResentNotice('');
         setPendingOtp({
           challengeId: data.challengeId,
           username: data.username || displayUser,
@@ -381,6 +384,7 @@ export function LoginScreen({
 
     setLoading(true);
     setError('');
+    setOtpResentNotice('');
     try {
       const { user: freshUser, idToken } = await refreshFirebaseUserAndToken(pendingOtp.firebaseUser);
       const deviceId = getOrCreateDeviceId();
@@ -424,9 +428,10 @@ export function LoginScreen({
   };
 
   const handleResendOtp = async () => {
-    if (!pendingOtp) return;
+    if (!pendingOtp || secondsLeft > 0) return;
     setLoading(true);
     setError('');
+    setOtpResentNotice('');
     try {
       const idToken = await pendingOtp.firebaseUser.getIdToken(true);
       const deviceId = getOrCreateDeviceId();
@@ -441,6 +446,7 @@ export function LoginScreen({
         throw new Error(data?.error || '');
       }
       setOtpCode('');
+      setOtpResentNotice(t(lang, 'تم إرسال كود جديد', 'New code sent'));
       setPendingOtp({
         ...pendingOtp,
         challengeId: data.challengeId,
@@ -568,17 +574,17 @@ export function LoginScreen({
   const tabs: Array<{ id: AuthTabMode; label: string; icon: typeof UserCheck }> = [
     {
       id: 'signup',
-      label: t(lang, 'جديد ؟ حاول تدخل تسجل', 'New? Try to sign up'),
+      label: t(lang, 'إنشاء حساب', 'Create account'),
       icon: UserPlus,
     },
     {
       id: 'returning',
-      label: t(lang, 'انت جيت تاني؟', 'You came back again?'),
+      label: t(lang, 'تسجيل الدخول', 'Sign in'),
       icon: UserCheck,
     },
     {
       id: 'admin',
-      label: t(lang, 'انا الادمن وانتو لا', "I'm the Admin, you're not"),
+      label: t(lang, 'الإدارة', 'Admin'),
       icon: ShieldCheck,
     },
   ];
@@ -670,18 +676,27 @@ export function LoginScreen({
           {/* OTP Verification Step */}
           {pendingOtp ? (
             <form onSubmit={handleVerifyOtp} className="mt-6 w-full space-y-4 text-start">
-              <div className="flex items-center justify-between border-b border-white/10 pb-3 text-xs">
-                <span className="font-bold text-white">
-                  {t(lang, 'كود التحقق', 'Verification Code')}
-                </span>
-                <span
-                  dir="ltr"
-                  className={`font-mono-tabular text-sm font-black ${
-                    secondsLeft <= 15 ? 'text-red-400' : 'text-white'
-                  }`}
-                >
-                  {secondsLeft > 0 ? `${secondsLeft}s` : t(lang, 'انتهى', 'Expired')}
-                </span>
+              <div className="space-y-1.5 border-b border-white/10 pb-3">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold text-white">
+                    {t(lang, 'كود التحقق', 'Verification Code')}
+                  </span>
+                  <span
+                    dir="ltr"
+                    className={`font-mono-tabular text-sm font-black ${
+                      secondsLeft <= 15 ? 'text-red-400' : 'text-white'
+                    }`}
+                  >
+                    {secondsLeft > 0 ? `${secondsLeft}s` : t(lang, 'انتهى', 'Expired')}
+                  </span>
+                </div>
+                <p className="text-xs leading-relaxed text-neutral-300">
+                  {t(
+                    lang,
+                    'تم إرسال الكود إلى تيليجرام الإدارة، وتنتهي صلاحيته خلال 90 ثانية.',
+                    "The code was sent to the administrator's Telegram and expires in 90 seconds."
+                  )}
+                </p>
               </div>
 
               <div>
@@ -712,19 +727,28 @@ export function LoginScreen({
 
                 <button
                   type="button"
-                  disabled={loading}
+                  disabled={loading || secondsLeft > 0}
                   onClick={handleResendOtp}
-                  className="inline-flex min-h-[44px] items-center justify-center rounded-[var(--nyxo-radius-control)] border border-white/20 bg-black px-4 py-2.5 text-xs font-semibold text-white transition hover:border-white/40 disabled:opacity-50"
+                  className="inline-flex min-h-[44px] items-center justify-center rounded-[var(--nyxo-radius-control)] border border-white/20 bg-black px-4 py-2.5 text-xs font-semibold text-white transition hover:border-white/40 disabled:opacity-50 whitespace-nowrap"
                 >
-                  {t(lang, 'كود جديد', 'New Code')}
+                  {secondsLeft > 0
+                    ? `${t(lang, 'كود جديد', 'New Code')} (${secondsLeft}s)`
+                    : t(lang, 'كود جديد', 'New Code')}
                 </button>
               </div>
+
+              {otpResentNotice && (
+                <div className="w-full rounded-[var(--nyxo-radius-control)] border border-white/25 bg-black px-3.5 py-2 text-center text-xs text-white">
+                  {otpResentNotice}
+                </div>
+              )}
 
               <button
                 type="button"
                 onClick={async () => {
                   setPendingOtp(null);
                   setOtpCode('');
+                  setOtpResentNotice('');
                   setError('');
                   await signOutUser().catch(() => {});
                 }}
@@ -879,7 +903,11 @@ export function LoginScreen({
                 className="nyxo-ease flex min-h-[46px] w-full items-center justify-center gap-2 rounded-[var(--nyxo-radius-control)] bg-white px-6 py-3 text-sm font-bold text-black transition duration-200 hover:bg-neutral-200 disabled:opacity-60"
               >
                 {loading && <Loader2 className="h-4 w-4 animate-spin" />}
-                <span>{t(lang, 'تسجيل الدخول', 'Sign In')}</span>
+                <span>
+                  {mode === 'signup'
+                    ? t(lang, 'إنشاء حساب', 'Create account')
+                    : t(lang, 'تسجيل الدخول', 'Sign in')}
+                </span>
               </button>
 
               {mode === 'returning' && (
