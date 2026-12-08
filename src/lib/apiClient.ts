@@ -244,6 +244,47 @@ export async function refreshActiveSession(options?: {
   return inflightRefreshPromise;
 }
 
+export async function verifyCandidateSessionToken(candidateToken: string): Promise<{
+  ok: boolean;
+  sessionToken?: string;
+  expiresInMs?: number;
+}> {
+  if (!candidateToken) {
+    return { ok: false };
+  }
+  try {
+    const res = await fetch('/api/auth/refresh', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'NYXO',
+        Authorization: `Bearer ${candidateToken}`,
+      },
+    });
+    if (!res.ok) {
+      return { ok: false };
+    }
+    const data = await res.json().catch(() => null);
+    if (!data || data.requiresAuth || data.sessionExpired || !data.ok) {
+      return { ok: false };
+    }
+    return {
+      ok: true,
+      sessionToken:
+        typeof data.sessionToken === 'string' && data.sessionToken
+          ? data.sessionToken
+          : candidateToken,
+      expiresInMs:
+        typeof data.expiresInMs === 'number' && data.expiresInMs > 0
+          ? data.expiresInMs
+          : DEFAULT_SESSION_TTL_MS,
+    };
+  } catch {
+    return { ok: false };
+  }
+}
+
 export async function reportTelemetryEvent(params: {
   eventType: 'search_miss' | 'source_error' | 'watching';
   summary: string;

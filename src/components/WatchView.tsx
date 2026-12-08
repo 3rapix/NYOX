@@ -85,6 +85,9 @@ export function WatchView({
   const [activeEpisodeNum, setActiveEpisodeNum] = useState(initialEpisodeNumber || 1);
 
   const [isSearchingSources, setIsSearchingSources] = useState(false);
+  const [needsFreshSourcesAfterReauth, setNeedsFreshSourcesAfterReauth] = useState(
+    sessionStatus === 'expired'
+  );
   const [sourceErrorKind, setSourceErrorKind] = useState<SourceErrorKind>('none');
   const [unairedAirDate, setUnairedAirDate] = useState('');
   const [sourceRetryNonce, setSourceRetryNonce] = useState(0);
@@ -177,19 +180,23 @@ export function WatchView({
     });
   }, [media.id, media.title, media.mediaType, media.year, currentSeason?.seasonNumber, currentEpisode?.number, userId, username]);
 
-  // Auto-re-fetch sources when session is restored after expiring before sources loaded
+  // Auto-re-fetch fresh sources whenever session recovers from expired before resuming playback
   useEffect(() => {
     const prev = prevSessionStatusRef.current;
     prevSessionStatusRef.current = sessionStatus;
-    if (
-      sessionStatus === 'active' &&
-      prev === 'expired' &&
-      sourceErrorKind === 'session_expired' &&
-      webSources.length === 0
-    ) {
+    if (sessionStatus === 'expired') {
+      setNeedsFreshSourcesAfterReauth(true);
+      return;
+    }
+    if (sessionStatus === 'active' && prev === 'expired') {
+      setNeedsFreshSourcesAfterReauth(true);
+      setManualPickedUrl(null);
+      setWebSources([]);
+      setSourceErrorKind('none');
+      setIsSearchingSources(true);
       setSourceRetryNonce((n) => n + 1);
     }
-  }, [sessionStatus, sourceErrorKind, webSources.length]);
+  }, [sessionStatus]);
 
   // Auto-discover & probe verified working servers + verified automatic subtitles for this episode
   useEffect(() => {
@@ -209,6 +216,7 @@ export function WatchView({
           return;
         }
         if (refreshOutcome === 'network_error') {
+          setNeedsFreshSourcesAfterReauth(false);
           setSourceErrorKind('network_or_upstream');
           return;
         }
@@ -262,6 +270,7 @@ export function WatchView({
         if (!cancelled) {
           const fetchedSources = Array.isArray(srcRes?.sources) ? srcRes.sources : [];
           setWebSources(fetchedSources);
+          setNeedsFreshSourcesAfterReauth(false);
           const epAir = currentEpisode?.airDate;
           const todayIso = new Date().toISOString().slice(0, 10);
           const isFutureEp = Boolean(
@@ -309,6 +318,7 @@ export function WatchView({
           if (tag === '__SESSION_EXPIRED__' || isSessionExpired()) {
             setSourceErrorKind('session_expired');
           } else {
+            setNeedsFreshSourcesAfterReauth(false);
             setSourceErrorKind('network_or_upstream');
             void reportTelemetryEvent({
               eventType: 'source_error',
@@ -509,12 +519,13 @@ export function WatchView({
       : '';
   const firstVerifiedServer = webSources[0];
 
-  const activeSourceUrl =
+  const rawActiveSourceUrl =
     manualPickedUrl ||
     customStoredStream ||
     firstVerifiedServer?.url ||
     safeStoredEmbed ||
     '';
+  const activeSourceUrl = needsFreshSourcesAfterReauth ? '' : rawActiveSourceUrl;
 
   const pickedWebSource = manualPickedUrl
     ? webSources.find((s) => s.url === manualPickedUrl)
@@ -730,7 +741,9 @@ export function WatchView({
           isArabicOrigin={isArabicOrigin}
           webSources={webSources}
           availableSubtitles={availableSubtitles}
-          isSearchingSources={isSearchingSources}
+          isSearchingSources={
+            isSearchingSources || (sessionStatus === 'active' && needsFreshSourcesAfterReauth)
+          }
           sourceErrorKind={sourceErrorKind}
           unairedAirDate={unairedAirDate}
           isReauthenticatingSession={isReauthenticatingSession}

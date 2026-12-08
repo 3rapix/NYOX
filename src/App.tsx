@@ -26,6 +26,7 @@ import {
   refreshActiveSession,
   setApiSessionToken,
   useSessionStatus,
+  verifyCandidateSessionToken,
 } from './lib/apiClient';
 import {
   appendRemainingSeasonsToLibrary,
@@ -316,22 +317,102 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [verifiedSession, sessionStatus]);
 
+  const routeToLoginFromExpiredSession = useCallback(
+    async (targetMode: 'returning' | 'admin' = 'returning', notice?: string) => {
+      clearApiSessionToken();
+      setVerifiedSession(null);
+      setReauthError('');
+      setAuthInitialMode(targetMode);
+      setAuthNotice(
+        notice ||
+          t(
+            lang,
+            'تعذر استعادة الجلسة، يرجى تسجيل الدخول مجدداً.',
+            'Could not restore your session. Please sign in again.'
+          )
+      );
+      if (targetMode !== 'admin') {
+        await signOutUser().catch(() => {});
+      }
+    },
+    [lang]
+  );
+
   const handleReauthenticateSession = useCallback(async (): Promise<boolean> => {
     const activeFbUser = auth.currentUser || user;
     if (!activeFbUser) {
-      clearApiSessionToken();
-      setVerifiedSession(null);
-      setAuthInitialMode('returning');
+      await routeToLoginFromExpiredSession('returning');
       return false;
     }
     setIsReauthenticatingSession(true);
     setReauthError('');
     try {
-      return await bootstrapServerSession(activeFbUser, { preserveOnNetworkError: true });
+      const { user: freshUser, idToken } = await refreshFirebaseUserAndToken(activeFbUser);
+      setUser(freshUser);
+
+      const res = await apiFetch('/api/auth/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          idToken,
+          deviceId: getOrCreateDeviceId(),
+          deviceLabel: getDeviceLabel(),
+        }),
+      });
+      const data = await res.json().catch(() => null);
+
+      if (!res.ok || !data?.authenticated || typeof data.sessionToken !== 'string') {
+        if (data?.banned) {
+          await routeToLoginFromExpiredSession(
+            'returning',
+            t(
+              lang,
+              'هذا الحساب موقوف من قِبل الإدارة.',
+              'This account has been suspended by the Admin.'
+            )
+          );
+        } else if (data?.requiresAdminPin) {
+          await routeToLoginFromExpiredSession('admin');
+        } else {
+          await routeToLoginFromExpiredSession('returning');
+        }
+        return false;
+      }
+
+      const refreshCheck = await verifyCandidateSessionToken(data.sessionToken);
+      if (!refreshCheck.ok || !refreshCheck.sessionToken) {
+        await routeToLoginFromExpiredSession(data.role === 'admin' ? 'admin' : 'returning');
+        return false;
+      }
+
+      const resolvedRole: 'user' | 'admin' = data.role === 'admin' ? 'admin' : 'user';
+      const resolvedUsername =
+        data.user?.username ||
+        freshUser.displayName ||
+        (resolvedRole === 'admin' ? 'ADMIN' : 'User');
+
+      setVerifiedSession({
+        uid: freshUser.uid,
+        role: resolvedRole,
+        username: resolvedUsername,
+      });
+      setAuthNotice('');
+      setReauthError('');
+      setAuthReady(true);
+      setApiSessionToken(
+        refreshCheck.sessionToken,
+        refreshCheck.expiresInMs ??
+          (typeof data.expiresInMs === 'number' ? data.expiresInMs : undefined)
+      );
+      upsertUserProfile(freshUser, '', '', resolvedRole === 'admin').catch(() => {});
+      return true;
+    } catch {
+      await routeToLoginFromExpiredSession('returning');
+      return false;
     } finally {
       setIsReauthenticatingSession(false);
     }
-  }, [user, bootstrapServerSession]);
+  }, [user, lang, routeToLoginFromExpiredSession]);
 
   const handleAuthenticated = useCallback(
     (payload: { user: User; role: 'user' | 'admin'; sessionToken: string }) => {

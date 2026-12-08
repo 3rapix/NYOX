@@ -754,6 +754,35 @@ function isUserActiveOnDevice(uid: string, deviceId: string, epoch: number): Ser
   return rec;
 }
 
+function syncServerlessTrustedDevice(
+  rec: ServerUserRecord,
+  deviceId: string,
+  epoch: number,
+  label = 'Trusted Device'
+): void {
+  const now = Date.now();
+  rec.status = 'approved';
+  if (epoch > rec.trustEpoch) {
+    rec.trustEpoch = epoch;
+  }
+  rec.lastSeenAt = now;
+  rec.lastDeviceId = deviceId;
+  const existing = rec.trustedDevices.find((d) => d.deviceId === deviceId);
+  if (existing) {
+    existing.lastSeenAt = now;
+  } else {
+    rec.trustedDevices = [
+      ...rec.trustedDevices.slice(-19),
+      {
+        deviceId,
+        label,
+        approvedAt: now,
+        lastSeenAt: now,
+      },
+    ];
+  }
+}
+
 export function authenticateApiRequest(req: Request): AuthenticatedContext | null {
   // 1. Check Authorization: Bearer <nyxo_session>
   const authHeader = req.headers.authorization;
@@ -769,6 +798,21 @@ export function authenticateApiRequest(req: Request): AuthenticatedContext | nul
             uid: active.uid,
             username: active.username,
             role: active.role,
+            deviceId: parsed.deviceId,
+          };
+        }
+        // In serverless runtimes, a sibling/cold instance or /api/auth/session hydration may leave vault.users[uid]
+        // without the newly approved device yet; honor the server-HMAC-signed token unless banned or epoch-revoked.
+        if (
+          IS_SERVERLESS_RUNTIME &&
+          rec.status !== 'banned' &&
+          parsed.epoch >= rec.trustEpoch
+        ) {
+          syncServerlessTrustedDevice(rec, parsed.deviceId, parsed.epoch);
+          return {
+            uid: rec.uid,
+            username: rec.username || parsed.username || 'user',
+            role: rec.role === 'admin' ? 'admin' : parsed.role === 'admin' ? 'admin' : 'user',
             deviceId: parsed.deviceId,
           };
         }
@@ -795,6 +839,20 @@ export function authenticateApiRequest(req: Request): AuthenticatedContext | nul
           uid: active.uid,
           username: active.username,
           role: active.role,
+          deviceId: cert.deviceId,
+        };
+      }
+      if (
+        IS_SERVERLESS_RUNTIME &&
+        cert.approved === true &&
+        rec.status !== 'banned' &&
+        cert.epoch >= rec.trustEpoch
+      ) {
+        syncServerlessTrustedDevice(rec, cert.deviceId, cert.epoch);
+        return {
+          uid: rec.uid,
+          username: rec.username || (cert.role === 'admin' ? 'ADMIN' : 'user'),
+          role: rec.role === 'admin' ? 'admin' : cert.role === 'admin' ? 'admin' : 'user',
           deviceId: cert.deviceId,
         };
       }
@@ -1769,6 +1827,21 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
 
     if (rec.role === 'admin' && isVerifiedAdminIdentity(verified)) {
       if (validCookie) {
+        const now = Date.now();
+        const adminDev = rec.trustedDevices.find((d) => d.deviceId === deviceId);
+        if (adminDev) {
+          adminDev.lastSeenAt = now;
+          adminDev.label = deviceLabel;
+        } else {
+          rec.trustedDevices = [
+            ...rec.trustedDevices.slice(-19),
+            { deviceId, label: deviceLabel, approvedAt: now, lastSeenAt: now },
+          ];
+        }
+        rec.lastSeenAt = now;
+        rec.lastDeviceId = deviceId;
+        rec.lastDeviceLabel = deviceLabel;
+        saveVault(vault);
         setDeviceCertCookie(req, res, {
           uid: rec.uid,
           role: 'admin',
@@ -1800,8 +1873,19 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
       Boolean(IS_SERVERLESS_RUNTIME && cert?.approved === true);
 
     if ((rec.status === 'approved' || (IS_SERVERLESS_RUNTIME && cert?.approved)) && validCookie && trustedOnDevice) {
+      const now = Date.now();
       rec.status = 'approved';
-      rec.lastSeenAt = Date.now();
+      const existingDev = rec.trustedDevices.find((d) => d.deviceId === deviceId);
+      if (existingDev) {
+        existingDev.lastSeenAt = now;
+        existingDev.label = deviceLabel;
+      } else {
+        rec.trustedDevices = [
+          ...rec.trustedDevices.slice(-19),
+          { deviceId, label: deviceLabel, approvedAt: now, lastSeenAt: now },
+        ];
+      }
+      rec.lastSeenAt = now;
       rec.lastDeviceId = deviceId;
       rec.lastDeviceLabel = deviceLabel;
       saveVault(vault);
@@ -1858,10 +1942,15 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
       return;
     }
 
+    const authHeader = req.headers.authorization;
+    const bearerParsed =
+      typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+        ? verifyHmacPayload<SessionTokenPayload>(authHeader.slice(7).trim())
+        : null;
     const cert = readDeviceCertCookie(req);
-    const epoch = rec?.trustEpoch ?? cert?.epoch ?? 1;
+    const epoch = rec?.trustEpoch ?? cert?.epoch ?? bearerParsed?.epoch ?? 1;
     if (rec) {
-      rec.lastSeenAt = Date.now();
+      syncServerlessTrustedDevice(rec, authCtx.deviceId, epoch);
       saveVault(vault);
     }
 

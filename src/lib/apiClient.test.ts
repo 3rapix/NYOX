@@ -4,8 +4,10 @@ import {
   clearApiSessionToken,
   getSessionStatus,
   isSessionExpired,
+  markSessionExpired,
   refreshActiveSession,
   setApiSessionToken,
+  verifyCandidateSessionToken,
 } from './apiClient';
 
 describe('apiClient 401 / requiresAuth interception & session refresh', () => {
@@ -119,5 +121,43 @@ describe('apiClient 401 / requiresAuth interception & session refresh', () => {
 
     expect(await refreshActiveSession({ force: true })).toBe('expired');
     expect(getSessionStatus()).toBe('expired');
+  });
+
+  it('verifyCandidateSessionToken leaves expired state intact when refresh returns 401 and returns refreshed token on 200', async () => {
+    markSessionExpired();
+    expect(getSessionStatus()).toBe('expired');
+
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ requiresAuth: true }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              sessionToken: 'verified_refresh_token',
+              expiresInMs: 3600_000,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        )
+    );
+
+    const failOutcome = await verifyCandidateSessionToken('candidate_1');
+    expect(failOutcome).toEqual({ ok: false });
+    expect(getSessionStatus()).toBe('expired');
+
+    const okOutcome = await verifyCandidateSessionToken('candidate_2');
+    expect(okOutcome).toEqual({
+      ok: true,
+      sessionToken: 'verified_refresh_token',
+      expiresInMs: 3600_000,
+    });
   });
 });

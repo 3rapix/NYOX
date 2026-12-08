@@ -384,12 +384,16 @@ export function NyxoPlayer({
   const sessionStatus = useSessionStatus();
   const prevSessionStatusRef = useRef(sessionStatus);
   const lastKnownPlaybackTimeRef = useRef(initialTime || 0);
+  const preservedReauthTimeRef = useRef<number | null>(null);
   const pendingResumeTimeRef = useRef<number | null>(null);
   const shouldResumeAfterReauthRef = useRef(false);
   const [playbackReloadNonce, setPlaybackReloadNonce] = useState(0);
+  const [subReloadNonce, setSubReloadNonce] = useState(0);
 
   const playerWrapperRef = useRef<HTMLDivElement | null>(null);
   const viewportBoxRef = useRef<HTMLDivElement | null>(null);
+  const expiredModalRef = useRef<HTMLDivElement | null>(null);
+  const reauthButtonRef = useRef<HTMLButtonElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
@@ -428,6 +432,12 @@ export function NyxoPlayer({
   const manualOffsetTouchedRef = useRef(false);
 
   const [embedPlaybackTime, setEmbedPlaybackTime] = useState(initialTime || 0);
+  const embedPlaybackTimeRef = useRef(embedPlaybackTime);
+  embedPlaybackTimeRef.current = embedPlaybackTime;
+  const prevSourceResetKeyRef = useRef(`${sourceUrl}::${effectiveSourceTypeInitialPlaceholder()}`);
+  function effectiveSourceTypeInitialPlaceholder(): string {
+    return sourceType;
+  }
   const [durationDisplay, setDurationDisplay] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
@@ -657,6 +667,8 @@ export function NyxoPlayer({
     setAutoNextCountdown(null);
     setDetectedDriftPrompt(null);
     manualOffsetTouchedRef.current = false;
+    shouldResumeAfterReauthRef.current = false;
+    preservedReauthTimeRef.current = null;
   }, [episodeSessionKey, isArabicOrigin]);
 
   // Restore saved subtitle timing offset per episode & track
@@ -681,8 +693,37 @@ export function NyxoPlayer({
     }
   }, [offsetStorageKey]);
 
-  // Reset stream-level playback state whenever sourceUrl changes
+  // Reset stream-level playback state whenever sourceUrl changes, while preserving re-auth resume position
   useEffect(() => {
+    const nextResetKey = `${sourceUrl}::${effectiveSourceType}`;
+    const sourceChanged = nextResetKey !== prevSourceResetKeyRef.current;
+    prevSourceResetKeyRef.current = nextResetKey;
+
+    if (shouldResumeAfterReauthRef.current || sessionStatus === 'expired') {
+      setVideoError('');
+      setEmbedAutoClockActive(false);
+      setIsPlaying(false);
+      setAutoNextCountdown(null);
+      setDetectedDriftPrompt(null);
+      hasNativePostMessageTimeRef.current = false;
+
+      if (sessionStatus === 'active' && Boolean(sourceUrl) && !isSearchingSources) {
+        const resumePos =
+          preservedReauthTimeRef.current !== null && preservedReauthTimeRef.current > 0
+            ? preservedReauthTimeRef.current
+            : lastKnownPlaybackTimeRef.current > 0
+            ? lastKnownPlaybackTimeRef.current
+            : initialTimeRef.current;
+        pendingResumeTimeRef.current = resumePos;
+        lastKnownPlaybackTimeRef.current = resumePos;
+        setEmbedPlaybackTime(resumePos);
+        shouldResumeAfterReauthRef.current = false;
+        preservedReauthTimeRef.current = null;
+      }
+      return;
+    }
+
+    if (!sourceChanged && !sourceUrl) return;
     setVideoError('');
     setEmbedPlaybackTime(initialTime || 0);
     lastKnownPlaybackTimeRef.current = initialTime || 0;
@@ -692,37 +733,46 @@ export function NyxoPlayer({
     setAutoNextCountdown(null);
     setDetectedDriftPrompt(null);
     hasNativePostMessageTimeRef.current = false;
-  }, [sourceUrl, effectiveSourceType, initialTime]);
+  }, [sourceUrl, effectiveSourceType, initialTime, isSearchingSources, sessionStatus]);
 
-  // Pause & snapshot position when session expires; resume at same position once re-authenticated
+  // Pause & snapshot position when session expires; resume at same position once fresh sources arrive after re-auth
   useEffect(() => {
     const prev = prevSessionStatusRef.current;
     prevSessionStatusRef.current = sessionStatus;
 
     if (sessionStatus === 'expired' && prev !== 'expired') {
       const v = videoRef.current;
+      let snap = lastKnownPlaybackTimeRef.current;
       if (v) {
         if (v.currentTime > 0) {
-          lastKnownPlaybackTimeRef.current = v.currentTime;
+          snap = v.currentTime;
         }
         v.pause();
-      } else if (embedPlaybackTime > 0) {
-        lastKnownPlaybackTimeRef.current = embedPlaybackTime;
+      } else if (embedPlaybackTimeRef.current > 0) {
+        snap = embedPlaybackTimeRef.current;
       }
+      lastKnownPlaybackTimeRef.current = snap;
+      preservedReauthTimeRef.current = snap;
       shouldResumeAfterReauthRef.current = true;
     } else if (sessionStatus === 'active' && prev === 'expired') {
-      if (shouldResumeAfterReauthRef.current) {
+      setVideoError('');
+      if (cues.length === 0 && effectiveSubUrl) {
+        setSubReloadNonce((n) => n + 1);
+      }
+      if (shouldResumeAfterReauthRef.current && sourceUrl && !isSearchingSources) {
         shouldResumeAfterReauthRef.current = false;
         const resumePos =
-          lastKnownPlaybackTimeRef.current > 0
+          preservedReauthTimeRef.current !== null && preservedReauthTimeRef.current > 0
+            ? preservedReauthTimeRef.current
+            : lastKnownPlaybackTimeRef.current > 0
             ? lastKnownPlaybackTimeRef.current
             : initialTimeRef.current;
+        preservedReauthTimeRef.current = null;
         pendingResumeTimeRef.current = resumePos;
-        setVideoError('');
         setPlaybackReloadNonce((n) => n + 1);
       }
     }
-  }, [sessionStatus, embedPlaybackTime]);
+  }, [sessionStatus, sourceUrl, isSearchingSources, cues.length, effectiveSubUrl]);
 
   // Sync playbackRate to HTML5 video element
   useEffect(() => {
@@ -867,6 +917,7 @@ export function NyxoPlayer({
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (sessionStatus === 'expired') return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
       if (
@@ -1022,7 +1073,62 @@ export function NyxoPlayer({
     cues.length,
     subtitleOffsetSec,
     applySubtitleOffset,
+    sessionStatus,
   ]);
+
+  // Focus trap inside session-expired modal while open
+  useEffect(() => {
+    if (sessionStatus !== 'expired') return;
+    const prevFocused = document.activeElement as HTMLElement | null;
+    const focusModal = () => {
+      if (reauthButtonRef.current && !reauthButtonRef.current.disabled) {
+        reauthButtonRef.current.focus();
+      } else {
+        expiredModalRef.current?.focus();
+      }
+    };
+    const rafId = window.requestAnimationFrame(focusModal);
+
+    const onTrapKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab') return;
+      const modalEl = expiredModalRef.current;
+      if (!modalEl) return;
+      const focusables = Array.from(
+        modalEl.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        )
+      ).filter((el) => el.offsetParent !== null || el === modalEl);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        modalEl.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+      if (!active || !modalEl.contains(active)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+        return;
+      }
+      if (e.shiftKey && active === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && active === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener('keydown', onTrapKeyDown, true);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      document.removeEventListener('keydown', onTrapKeyDown, true);
+      if (prevFocused && typeof prevFocused.focus === 'function') {
+        prevFocused.focus();
+      }
+    };
+  }, [sessionStatus]);
 
   // Fetch & decode verified automatic subtitles
   useEffect(() => {
@@ -1127,7 +1233,7 @@ export function NyxoPlayer({
       window.clearTimeout(timeoutId);
       controller.abort();
     };
-  }, [effectiveSubUrl, showOsd, lang]);
+  }, [effectiveSubUrl, showOsd, lang, subReloadNonce]);
 
   // Direct / HLS <video> setup — strictly tied ONLY to [effectiveUrl, effectiveSourceType, playbackReloadNonce] so pause/play/fullscreen/HUD never destroy the buffer
   useEffect(() => {
@@ -1484,7 +1590,7 @@ export function NyxoPlayer({
         }
       >
         {/* Edge Reveal Sensor & Floating Auto-Hiding Fullscreen HUD */}
-        {isFullscreenActive && (
+        {isFullscreenActive && sessionStatus !== 'expired' && (
           <>
             <div
               onMouseEnter={wakeHud}
@@ -1576,6 +1682,13 @@ export function NyxoPlayer({
             isFullscreenActive ? 'h-full' : 'aspect-video'
           }`}
         >
+          <div
+            aria-hidden={sessionStatus === 'expired'}
+            inert={sessionStatus === 'expired'}
+            className={`h-full w-full ${
+              sessionStatus === 'expired' ? 'pointer-events-none select-none opacity-35' : ''
+            }`}
+          >
           {effectiveSourceType === 'video' && effectiveUrl ? (
             <>
               <video
@@ -1735,7 +1848,7 @@ export function NyxoPlayer({
                     {t(lang, 'جاري جلب وفحص أفضل بث متاح...', 'Fetching and verifying best stream...')}
                   </p>
                 </>
-              ) : (
+              ) : sessionStatus === 'expired' ? null : (
                 <>
                   <div className="flex h-14 w-14 items-center justify-center rounded-full border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] text-[color:var(--nyxo-accent)]">
                     <Play className="h-6 w-6 fill-current" />
@@ -1820,55 +1933,6 @@ export function NyxoPlayer({
                   )}
                 </>
               )}
-            </div>
-          )}
-
-          {/* Session Expired Recovery Modal Over Player (works in normal & fullscreen modes) */}
-          {sessionStatus === 'expired' && (
-            <div
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="player-session-expired-title"
-              className="absolute inset-0 z-40 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm"
-            >
-              <div className="w-full max-w-sm space-y-4 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-6 text-center shadow-2xl">
-                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-red-500/35 bg-red-950/35 text-red-200">
-                  <AlertCircle className="h-6 w-6" />
-                </div>
-                <div className="space-y-1.5">
-                  <h3
-                    id="player-session-expired-title"
-                    className="text-base font-bold text-[color:var(--nyxo-text)]"
-                  >
-                    {t(lang, 'انتهت صلاحية الجلسة', 'Your session ended')}
-                  </h3>
-                  <p className="text-xs leading-relaxed text-[color:var(--nyxo-text-muted)]">
-                    {t(
-                      lang,
-                      'انتهت جلستك الحالية. سجّل الدخول مجدداً لاستكمال التشغيل من نفس النقطة.',
-                      'Your session expired. Sign in again to resume playback from your current position.'
-                    )}
-                  </p>
-                  {reauthError && (
-                    <p className="pt-1 text-xs text-red-300">{reauthError}</p>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  disabled={isReauthenticatingSession}
-                  onClick={() => {
-                    void onReauthenticateSession?.();
-                  }}
-                  className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-5 py-2.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] disabled:opacity-60"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${isReauthenticatingSession ? 'animate-spin' : ''}`} />
-                  <span>
-                    {isReauthenticatingSession
-                      ? t(lang, 'جاري تجديد الجلسة...', 'Signing in...')
-                      : t(lang, 'تسجيل الدخول مجدداً', 'Sign in again')}
-                  </span>
-                </button>
-              </div>
             </div>
           )}
 
@@ -2039,11 +2103,72 @@ export function NyxoPlayer({
               lang={lang}
             />
           )}
+          </div>
+
+          {/* Session Expired Recovery Modal (proper focus-trapped modal; underlying controls inert & disabled) */}
+          {sessionStatus === 'expired' && (
+            <div
+              ref={expiredModalRef}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="player-session-expired-title"
+              tabIndex={-1}
+              className={`${
+                isNativeFullscreen ? 'absolute' : 'fixed'
+              } inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm focus:outline-none`}
+            >
+              <div className="w-full max-w-sm space-y-4 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-6 text-center shadow-2xl">
+                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-red-500/35 bg-red-950/35 text-red-200">
+                  <AlertCircle className="h-6 w-6" />
+                </div>
+                <div className="space-y-1.5">
+                  <h3
+                    id="player-session-expired-title"
+                    className="text-base font-bold text-[color:var(--nyxo-text)]"
+                  >
+                    {t(lang, 'انتهت صلاحية الجلسة', 'Your session ended')}
+                  </h3>
+                  <p className="text-xs leading-relaxed text-[color:var(--nyxo-text-muted)]">
+                    {t(
+                      lang,
+                      'انتهت جلستك الحالية. سجّل الدخول مجدداً لاستكمال التشغيل من نفس النقطة.',
+                      'Your session expired. Sign in again to resume playback from your current position.'
+                    )}
+                  </p>
+                  {reauthError && (
+                    <p className="pt-1 text-xs text-red-300">{reauthError}</p>
+                  )}
+                </div>
+                <button
+                  ref={reauthButtonRef}
+                  type="button"
+                  disabled={isReauthenticatingSession}
+                  onClick={() => {
+                    void onReauthenticateSession?.();
+                  }}
+                  className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-5 py-2.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${isReauthenticatingSession ? 'animate-spin' : ''}`} />
+                  <span>
+                    {isReauthenticatingSession
+                      ? t(lang, 'جاري تجديد الجلسة...', 'Signing in...')
+                      : t(lang, 'تسجيل الدخول مجدداً', 'Sign in again')}
+                  </span>
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
       {/* Clean Minimal Control Strip */}
-      <div className="relative flex flex-wrap items-center justify-between gap-3 rounded-b-[var(--nyxo-radius-card)] border-t border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-4 py-3.5">
+      <div
+        aria-hidden={sessionStatus === 'expired'}
+        inert={sessionStatus === 'expired'}
+        className={`relative flex flex-wrap items-center justify-between gap-3 rounded-b-[var(--nyxo-radius-card)] border-t border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-4 py-3.5 ${
+          sessionStatus === 'expired' ? 'pointer-events-none select-none opacity-40' : ''
+        }`}
+      >
         {/* Active Stream Info / Clean Auto-Backup Switcher */}
         <div className="flex flex-wrap items-center gap-2">
           {webSources.length > 0 ? (
@@ -2057,8 +2182,9 @@ export function NyxoPlayer({
                   <button
                     key={`${src.url}_${idx}`}
                     type="button"
+                    disabled={sessionStatus === 'expired'}
                     onClick={() => onChangeSource(src.url, src.sourceType)}
-                    className={`min-h-[36px] rounded-[var(--nyxo-radius-control)] px-3.5 py-1.5 text-xs font-semibold transition whitespace-nowrap ${
+                    className={`min-h-[36px] rounded-[var(--nyxo-radius-control)] px-3.5 py-1.5 text-xs font-semibold transition whitespace-nowrap disabled:cursor-not-allowed ${
                       isCurrent
                         ? 'bg-[color:var(--nyxo-text)] text-[color:var(--nyxo-bg)]'
                         : 'border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] text-[color:var(--nyxo-text-muted)] hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)]'
@@ -2092,6 +2218,7 @@ export function NyxoPlayer({
           {effectiveSourceType === 'video' && effectiveUrl && (
             <select
               aria-label={t(lang, 'سرعة التشغيل', 'Playback Speed')}
+              disabled={sessionStatus === 'expired'}
               value={playbackRate}
               onChange={(e) => {
                 const nextRate = parseFloat(e.target.value) || 1;
@@ -2099,7 +2226,7 @@ export function NyxoPlayer({
                 showOsd(`${t(lang, 'السرعة', 'Speed')} ${nextRate}x`);
               }}
               dir="ltr"
-              className="min-h-[36px] rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] px-2.5 py-1.5 font-mono-tabular text-xs font-semibold text-[color:var(--nyxo-text)] transition hover:border-[color:var(--nyxo-border-strong)] focus:outline-none"
+              className="min-h-[36px] rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] px-2.5 py-1.5 font-mono-tabular text-xs font-semibold text-[color:var(--nyxo-text)] transition hover:border-[color:var(--nyxo-border-strong)] focus:outline-none disabled:cursor-not-allowed"
               title={t(lang, 'سرعة التشغيل', 'Playback Speed')}
             >
               {PLAYBACK_RATES.map((rate) => (
@@ -2114,8 +2241,9 @@ export function NyxoPlayer({
             <div ref={subMenuContainerRef} className="relative">
               <button
                 type="button"
+                disabled={sessionStatus === 'expired'}
                 onClick={() => setShowSubMenu((v) => !v)}
-                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border px-3.5 py-1.5 text-xs font-semibold transition whitespace-nowrap ${
+                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border px-3.5 py-1.5 text-xs font-semibold transition whitespace-nowrap disabled:cursor-not-allowed ${
                   subEnabled && cues.length > 0
                     ? 'border-[color:var(--nyxo-accent)] bg-[color:var(--nyxo-surface-2)] text-[color:var(--nyxo-text)]'
                     : 'border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] text-[color:var(--nyxo-text-muted)] hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)]'
@@ -2135,7 +2263,7 @@ export function NyxoPlayer({
                 )}
               </button>
 
-              {showSubMenu && (
+              {showSubMenu && sessionStatus !== 'expired' && (
                 <div className="absolute bottom-full end-0 z-40 mb-2 w-[min(390px,calc(100vw-2rem))] max-h-[min(68vh,460px)] overflow-y-auto overscroll-contain space-y-2.5 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)]/95 p-3.5 shadow-2xl backdrop-blur-xl">
                   <div className="flex items-center justify-between gap-2 border-b border-zinc-800 pb-2.5">
                     <div className="min-w-0 space-y-0.5">
@@ -2410,8 +2538,9 @@ export function NyxoPlayer({
 
           <button
             type="button"
+            disabled={sessionStatus === 'expired'}
             onClick={toggleFullscreen}
-            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-4 py-1.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] whitespace-nowrap"
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-4 py-1.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] whitespace-nowrap disabled:cursor-not-allowed"
             title={t(lang, 'ملء الشاشة (F)', 'Fullscreen (F)')}
           >
             <Maximize2 className="h-3.5 w-3.5" />

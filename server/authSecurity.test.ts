@@ -175,6 +175,26 @@ describe('POST /api/auth/refresh', () => {
       expect(unauthRes.status).toBe(401);
       const unauthJson = await unauthRes.json();
       expect(unauthJson.requiresAuth).toBe(true);
+
+      // Cookie issued by /api/auth/refresh also authenticates stream/subtitle routes and subsequent refresh calls
+      const cookiePair = setCookie.split(';')[0];
+      expect(cookiePair).toContain('nyxo_device_cert=');
+
+      const cookieRefreshRes = await fetch(`http://127.0.0.1:${port}/api/auth/refresh`, {
+        method: 'POST',
+        headers: {
+          Cookie: cookiePair,
+          'X-Requested-With': 'NYXO',
+        },
+      });
+      expect(cookieRefreshRes.status).toBe(200);
+
+      const streamAuthCheckRes = await fetch(`http://127.0.0.1:${port}/api/stream/hls?url=invalid`, {
+        headers: {
+          Cookie: cookiePair,
+        },
+      });
+      expect(streamAuthCheckRes.status).toBe(400);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
