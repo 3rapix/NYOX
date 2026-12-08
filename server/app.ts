@@ -28,6 +28,13 @@ import {
   securityHeadersMiddleware,
   verifyCsrfMiddleware,
 } from './authSecurity.ts';
+import {
+  buildStreamProxyUrl,
+  isAllowedStreamUpstream,
+  parseSafeExternalHttpUrl,
+} from './streamAllowlist.ts';
+
+export { parseSafeExternalHttpUrl };
 
 // Pure-Node CRC32 + uncompressed ZIP builder for NYXO Chrome Extension download
 function crc32(buf: Buffer): number {
@@ -103,85 +110,7 @@ function createZipBuffer(files: Array<{ name: string; content: string }>): Buffe
   return Buffer.concat([...localParts, ...centralParts, endRecord]);
 }
 
-export function parseSafeExternalHttpUrl(rawUrl: string): URL | null {
-  let parsedUrl: URL | null = null;
-  try {
-    parsedUrl = new URL(rawUrl.split('#')[0].trim());
-  } catch {
-    return null;
-  }
-  if (!['http:', 'https:'].includes(parsedUrl.protocol)) return null;
-  if (parsedUrl.username || parsedUrl.password) return null;
-
-  const rawHost = parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  if (!rawHost) return null;
-
-  // Reject single-integer decimal, hex, or octal IP obfuscations (e.g., http://2130706433 or http://0x7f000001)
-  if (/^\d+$/.test(rawHost) || /^0x[0-9a-f]+$/i.test(rawHost) || /^0\d+\./.test(rawHost)) {
-    return null;
-  }
-
-  // Strip IPv4-mapped IPv6 prefix ::ffff: (dotted or hex form) for uniform IPv4 checks
-  let normalizedIpv4 = rawHost;
-  const v4MappedDotted = rawHost.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
-  if (v4MappedDotted) {
-    normalizedIpv4 = v4MappedDotted[1];
-  } else {
-    const v4MappedHex = rawHost.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
-    if (v4MappedHex) {
-      const hi = parseInt(v4MappedHex[1], 16);
-      const lo = parseInt(v4MappedHex[2], 16);
-      normalizedIpv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-    }
-  }
-
-  const isPrivateHost =
-    rawHost === 'localhost' ||
-    rawHost === '::' ||
-    rawHost === '::1' ||
-    rawHost.startsWith('::ffff:') ||
-    rawHost.startsWith('fc') ||
-    rawHost.startsWith('fd') ||
-    rawHost.startsWith('fe80:') ||
-    rawHost.startsWith('fe80%') ||
-    rawHost.startsWith('ff') ||
-    normalizedIpv4 === '0.0.0.0' ||
-    normalizedIpv4.startsWith('0.') ||
-    normalizedIpv4.startsWith('127.') ||
-    normalizedIpv4.startsWith('10.') ||
-    normalizedIpv4.startsWith('192.168.') ||
-    normalizedIpv4.startsWith('169.254.') ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(normalizedIpv4) ||
-    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(normalizedIpv4) ||
-    rawHost.endsWith('.internal') ||
-    rawHost.endsWith('.local') ||
-    rawHost.endsWith('.localhost');
-
-  if (isPrivateHost) {
-    return null;
-  }
-  return parsedUrl;
-}
-
-// Any new CDN hosts must be added to this list before /api/stream/hls or /api/stream/mp4 can proxy them.
-const ALLOWED_UPSTREAM_HOSTS = [
-  'vidzee.wtf',
-  'vidnest.fun',
-  'myseed.tv',
-  '2vcdn.skin',
-  '2embed.cc',
-  'megaplay.buzz',
-  'ok.ru',
-  'dailymotion.com',
-  'archive.org',
-];
-
-function isAllowedUpstream(host: string): boolean {
-  const normalized = host.trim().toLowerCase().replace(/\.$/, '');
-  return ALLOWED_UPSTREAM_HOSTS.some(
-    (entry) => normalized === entry || normalized.endsWith('.' + entry)
-  );
-}
+// Shared upstream host allowlist and safe URL/port validator live in ./streamAllowlist.ts.
 
 class PayloadTooLargeError extends Error {
   constructor() {
@@ -228,7 +157,7 @@ function rewriteM3u8Playlist(playlistText: string, baseUrl: string, refererUrl: 
     }
   };
   const wrapProxyUrl = (rawTarget: string): string =>
-    `/api/stream/hls?url=${encodeURIComponent(resolveAbs(rawTarget))}&ref=${encodeURIComponent(refererUrl)}`;
+    buildStreamProxyUrl('hls', resolveAbs(rawTarget), refererUrl);
 
   const lines = playlistText.replace(/\r\n?/g, '\n').split('\n');
   const segmentAbsUrls = new Set<string>();
@@ -636,11 +565,15 @@ export function createApiApp(): express.Express {
 
     const parsedUrl = parseSafeExternalHttpUrl(rawUrl);
     if (!parsedUrl) {
-      res.status(400).send('Invalid stream URL');
+      res.status(400).json({ error: 'Invalid stream URL' });
       return;
     }
-    if (!isAllowedUpstream(parsedUrl.hostname)) {
-      res.status(403).send('Upstream host is not allowed');
+    const hostGrant = typeof req.query.hg === 'string' ? req.query.hg.trim() : '';
+    if (!isAllowedStreamUpstream(parsedUrl.hostname, hostGrant)) {
+      res.status(403).json({
+        error: `Upstream host "${parsedUrl.hostname}" is not allowed`,
+        rejectedHost: parsedUrl.hostname,
+      });
       return;
     }
 
@@ -814,11 +747,15 @@ export function createApiApp(): express.Express {
 
     const parsedUrl = parseSafeExternalHttpUrl(rawUrl);
     if (!parsedUrl) {
-      res.status(400).send('Invalid MP4 stream URL');
+      res.status(400).json({ error: 'Invalid MP4 stream URL' });
       return;
     }
-    if (!isAllowedUpstream(parsedUrl.hostname)) {
-      res.status(403).send('Upstream host is not allowed');
+    const hostGrant = typeof req.query.hg === 'string' ? req.query.hg.trim() : '';
+    if (!isAllowedStreamUpstream(parsedUrl.hostname, hostGrant)) {
+      res.status(403).json({
+        error: `Upstream host "${parsedUrl.hostname}" is not allowed`,
+        rejectedHost: parsedUrl.hostname,
+      });
       return;
     }
     const parsedRef = omitReferer ? null : parseSafeExternalHttpUrl(rawRef);

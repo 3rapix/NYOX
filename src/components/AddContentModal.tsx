@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import type { DiscoveredMediaPayload, MediaType } from '../types/media';
 import { apiFetch, getDeviceLabel, getOrCreateDeviceId, reportTelemetryEvent } from '../lib/apiClient';
-import { logSilentActivity } from '../lib/firebase';
+import { extractFirestoreErrorDetails, logSilentActivity } from '../lib/firebase';
 import { mediaTypeLabelTranslated, t, toFriendlyErrorMessage, type AppLang } from '../lib/i18n';
 import { MediaPoster } from './MediaPoster';
 
@@ -41,6 +41,7 @@ export function AddContentModal({
   const [isSearching, setIsSearching] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState('');
+  const [saveError, setSaveError] = useState('');
   const [notFoundMessage, setNotFoundMessage] = useState('');
   const [discovered, setDiscovered] = useState<DiscoveredMediaPayload | null>(null);
 
@@ -69,6 +70,7 @@ export function AddContentModal({
     const trimmed = searchText.trim();
     if (!trimmed) return;
     setError('');
+    setSaveError('');
     setNotFoundMessage('');
     setDiscovered(null);
     setIsSearching(true);
@@ -142,6 +144,7 @@ export function AddContentModal({
     if (!discovered) return;
     setIsSaving(true);
     setError('');
+    setSaveError('');
     try {
       let finalPayload = discovered;
       if (withAllSeasons && discovered.hasMoreSeasons) {
@@ -182,16 +185,24 @@ export function AddContentModal({
       setExcludeIds([]);
       setDiscovered(null);
       setNotFoundMessage('');
+      setSaveError('');
       onClose();
     } catch (err: any) {
-      setError(
-        toFriendlyErrorMessage(
-          err,
-          lang,
-          'حصلت مشكلة في الحفظ، جرّب تاني.',
-          'Could not save right now, please try again.'
-        )
-      );
+      const { code } = extractFirestoreErrorDetails(err);
+      const baseMsg =
+        code === 'permission-denied'
+          ? t(
+              lang,
+              `تعذر الحفظ بسبب الصلاحيات (${code}). تأكد من تفعيل بريدك الإلكتروني ثم حاول مجدداً.`,
+              `Could not save due to permissions (${code}). Make sure your email is verified and try again.`
+            )
+          : `${toFriendlyErrorMessage(
+              err,
+              lang,
+              'حصلت مشكلة في الحفظ، جرّب تاني.',
+              'Could not save right now, please try again.'
+            )}${code && code !== 'unknown' ? ` (${code})` : ''}`;
+      setSaveError(baseMsg);
     } finally {
       setIsSaving(false);
     }
@@ -424,6 +435,16 @@ export function AddContentModal({
                 </p>
               </div>
             </div>
+
+            {saveError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-[var(--nyxo-radius-control)] border border-red-500/40 bg-red-950/40 px-4 py-3 text-xs text-red-200"
+              >
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-300" />
+                <span>{saveError}</span>
+              </div>
+            )}
 
             {discovered.hasMoreSeasons ? (
               <div className="space-y-3 border-t border-[color:var(--nyxo-border)] pt-4">

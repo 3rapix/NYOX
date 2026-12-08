@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
+  AlertCircle,
   Film,
   Globe,
   Info,
   LogOut,
   Play,
   Plus,
+  RefreshCw,
   Search,
   ShieldCheck,
   Star,
@@ -25,7 +27,9 @@ import {
   appendRemainingSeasonsToLibrary,
   auth,
   deleteLibraryMedia,
+  extractFirestoreErrorDetails,
   fetchMediaSeasons,
+  refreshFirebaseUserAndToken,
   saveDiscoveredMediaToLibrary,
   signOutUser,
   subscribeUserLibrary,
@@ -112,6 +116,9 @@ export default function App() {
 
   const [library, setLibrary] = useState<LibraryMedia[]>([]);
   const [loadingLibrary, setLoadingLibrary] = useState(true);
+  const [libraryError, setLibraryError] = useState<{ code: string; message: string } | null>(null);
+  const [libraryRetryNonce, setLibraryRetryNonce] = useState(0);
+  const [isRetryingLibrary, setIsRetryingLibrary] = useState(false);
 
   const [activeSection, setActiveSection] = useState<ActiveSection>('library');
   const [filterType, setFilterType] = useState<FilterType>('all');
@@ -186,7 +193,8 @@ export default function App() {
       initialCheckDone = true;
 
       try {
-        const idToken = await firebaseUser.getIdToken();
+        const { user: freshUser, idToken } = await refreshFirebaseUserAndToken(firebaseUser);
+        setUser(freshUser);
         const res = await apiFetch('/api/auth/session', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -203,15 +211,15 @@ export default function App() {
           const resolvedRole: 'user' | 'admin' = data.role === 'admin' ? 'admin' : 'user';
           const resolvedUsername =
             data.user?.username ||
-            firebaseUser.displayName ||
+            freshUser.displayName ||
             (resolvedRole === 'admin' ? 'ADMIN' : 'User');
           setVerifiedSession({
-            uid: firebaseUser.uid,
+            uid: freshUser.uid,
             role: resolvedRole,
             username: resolvedUsername,
           });
           setAuthNotice('');
-          upsertUserProfile(firebaseUser, '', '', resolvedRole === 'admin').catch(() => {});
+          upsertUserProfile(freshUser, '', '', resolvedRole === 'admin').catch(() => {});
           setAuthReady(true);
           return;
         }
@@ -260,8 +268,19 @@ export default function App() {
         role: payload.role,
         username: payload.user.displayName || (payload.role === 'admin' ? 'ADMIN' : 'User'),
       });
+      setLibraryError(null);
       setAuthNotice('');
       setAuthReady(true);
+      void refreshFirebaseUserAndToken(payload.user)
+        .then(({ user: freshUser }) => {
+          setUser(freshUser);
+          if (freshUser.emailVerified || payload.role === 'admin') {
+            upsertUserProfile(freshUser, '', '', payload.role === 'admin').catch(() => {});
+            setLibraryError(null);
+            setLibraryRetryNonce((n) => n + 1);
+          }
+        })
+        .catch(() => {});
     },
     []
   );
@@ -334,22 +353,66 @@ export default function App() {
   useEffect(() => {
     if (!authReady || !user || !verifiedSession) {
       setLibrary([]);
+      setLibraryError(null);
       setLoadingLibrary(false);
       return;
     }
     setLoadingLibrary(true);
+    setLibraryError(null);
     const unsub = subscribeUserLibrary(
       user.uid,
       (items) => {
         setLibrary(items);
+        setLibraryError(null);
         setLoadingLibrary(false);
       },
-      () => {
+      (err) => {
         setLoadingLibrary(false);
+        setLibraryError(extractFirestoreErrorDetails(err));
       }
     );
     return () => unsub();
-  }, [authReady, user, verifiedSession]);
+  }, [authReady, user, verifiedSession, libraryRetryNonce]);
+
+  const handleRetryLibrary = useCallback(async () => {
+    if (!user) return;
+    setIsRetryingLibrary(true);
+    try {
+      const { user: freshUser } = await refreshFirebaseUserAndToken(user);
+      setUser(freshUser);
+      if (freshUser.emailVerified || verifiedSession?.role === 'admin') {
+        await upsertUserProfile(freshUser, '', '', verifiedSession?.role === 'admin').catch(() => {});
+      }
+      setLibraryError(null);
+      setLibraryRetryNonce((n) => n + 1);
+    } finally {
+      setIsRetryingLibrary(false);
+    }
+  }, [user, verifiedSession]);
+
+  // Auto-refresh token when returning to the tab after verifying email in another tab
+  useEffect(() => {
+    if (!authReady || !user || !verifiedSession) return;
+    if (user.emailVerified && libraryError?.code !== 'permission-denied') return;
+
+    const refreshOnFocus = async () => {
+      if (document.visibilityState === 'hidden') return;
+      const { user: freshUser } = await refreshFirebaseUserAndToken(user);
+      if (freshUser.emailVerified) {
+        setUser(freshUser);
+        await upsertUserProfile(freshUser, '', '', verifiedSession.role === 'admin').catch(() => {});
+        setLibraryError(null);
+        setLibraryRetryNonce((n) => n + 1);
+      }
+    };
+
+    window.addEventListener('focus', refreshOnFocus);
+    document.addEventListener('visibilitychange', refreshOnFocus);
+    return () => {
+      window.removeEventListener('focus', refreshOnFocus);
+      document.removeEventListener('visibilitychange', refreshOnFocus);
+    };
+  }, [authReady, user, verifiedSession, libraryError?.code]);
 
   // Handle ?importUrl=... sent by NYXO Companion Browser Extension
   useEffect(() => {
@@ -442,8 +505,16 @@ export default function App() {
   }, [sectionBaseList, filterType, searchQuery]);
 
   const handleConfirmAddMedia = async (discovered: DiscoveredMediaPayload) => {
-    if (!user) return;
-    const newId = await saveDiscoveredMediaToLibrary(user.uid, discovered);
+    if (!user) {
+      throw new Error(t(lang, 'يرجى تسجيل الدخول أولاً.', 'Please sign in first.'));
+    }
+    const { user: freshUser } = await refreshFirebaseUserAndToken(user);
+    setUser(freshUser);
+    if (freshUser.emailVerified || verifiedSession?.role === 'admin') {
+      await upsertUserProfile(freshUser, '', '', verifiedSession?.role === 'admin').catch(() => {});
+    }
+    const newId = await saveDiscoveredMediaToLibrary(freshUser.uid, discovered);
+    setLibraryError(null);
     setShowAdminPanel(false);
     setActiveSection('library');
     setWatchingTarget(null);
@@ -905,7 +976,7 @@ export default function App() {
         ) : (
           <div className="space-y-8">
             {/* Compact Cinematic Spotlight Banner */}
-            {spotlightMedia && !loadingLibrary && (
+            {spotlightMedia && !loadingLibrary && !libraryError && (
               <section className="relative overflow-hidden rounded-[22px] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)]">
                 {(spotlightMedia.backdropUrl || spotlightMedia.posterUrl) && (
                   <div className="pointer-events-none absolute inset-0">
@@ -1102,6 +1173,51 @@ export default function App() {
                     <div className="h-3.5 w-3/4 animate-pulse rounded bg-[color:var(--nyxo-surface)]" />
                   </div>
                 ))}
+              </div>
+            ) : libraryError ? (
+              <div
+                role="alert"
+                className="flex flex-col items-center justify-center gap-4 rounded-[22px] border border-red-500/35 bg-[color:var(--nyxo-surface)] px-6 py-16 text-center"
+              >
+                <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-red-500/35 bg-red-950/35 text-red-200">
+                  <AlertCircle className="h-6 w-6" />
+                </div>
+                <div className="max-w-md space-y-2">
+                  <h2 className="text-lg font-bold text-[color:var(--nyxo-text)]">
+                    {t(lang, 'تعذر تحميل المكتبة', 'Could not load library')}
+                  </h2>
+                  <p className="text-xs leading-relaxed text-[color:var(--nyxo-text-muted)]">
+                    {libraryError.code === 'permission-denied' && !user?.emailVerified
+                      ? t(
+                          lang,
+                          'يرجى تأكيد بريدك الإلكتروني عبر الرابط المرسل إليك ثم الضغط على إعادة المحاولة.',
+                          'Please verify your email via the link sent to your inbox, then click Retry.'
+                        )
+                      : libraryError.code === 'permission-denied'
+                      ? t(
+                          lang,
+                          'تم رفض صلاحية الوصول إلى المكتبة. اضغط إعادة المحاولة لتحديث الجلسة.',
+                          'Access to your library was denied. Click Retry to refresh your session.'
+                        )
+                      : t(
+                          lang,
+                          'حدث خطأ أثناء تحميل بيانات المكتبة. حاول مرة أخرى.',
+                          'An error occurred while loading your library. Please try again.'
+                        )}
+                  </p>
+                  <p className="font-mono-tabular text-[11px] text-red-200/90" dir="ltr">
+                    {t(lang, 'رمز الخطأ:', 'Error code:')} {libraryError.code}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleRetryLibrary}
+                  disabled={isRetryingLibrary}
+                  className="nyxo-ease inline-flex min-h-[42px] items-center gap-2 rounded-full bg-[color:var(--nyxo-accent)] px-6 py-2.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition duration-200 hover:bg-[color:var(--nyxo-accent-hover)] disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-4 w-4 ${isRetryingLibrary ? 'animate-spin' : ''}`} />
+                  <span>{t(lang, 'إعادة المحاولة', 'Retry')}</span>
+                </button>
               </div>
             ) : filteredLibrary.length === 0 ? (
               <div className="flex flex-col items-center justify-center gap-4 rounded-[22px] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-6 py-20 text-center">

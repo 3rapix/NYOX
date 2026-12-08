@@ -20,6 +20,7 @@ import {
   auth,
   logSilentActivity,
   loginUserWithEmail,
+  refreshFirebaseUserAndToken,
   registerUserWithEmail,
   resetUserPassword,
   saveAdminPinFirestore,
@@ -284,8 +285,8 @@ export function LoginScreen({
       const deviceId = getOrCreateDeviceId();
       const deviceLabel = getDeviceLabel();
       const fbUser = await loginUserWithEmail(cleanEmail, password, deviceId, deviceLabel);
-      const displayUser = (fbUser.displayName || cleanEmail.split('@')[0] || 'user').trim();
-      const idToken = await fbUser.getIdToken();
+      const { user: freshUser, idToken } = await refreshFirebaseUserAndToken(fbUser);
+      const displayUser = (freshUser.displayName || cleanEmail.split('@')[0] || 'user').trim();
 
       const res = await apiFetch('/api/auth/login-check', {
         method: 'POST',
@@ -309,7 +310,7 @@ export function LoginScreen({
       if (data.requiresOtp) {
         if (data.requestType === 'new_device') {
           void logSilentActivity({
-            uid: fbUser.uid,
+            uid: freshUser.uid,
             username: displayUser,
             eventType: 'new_device_attempt',
             summary: `Blocked login from unrecognized device (${deviceLabel})`,
@@ -323,7 +324,7 @@ export function LoginScreen({
           username: data.username || displayUser,
           requestType: data.requestType === 'new_device' ? 'new_device' : 'signup',
           expiresAt: Number(data.expiresAt) || Date.now() + 90_000,
-          firebaseUser: fbUser,
+          firebaseUser: freshUser,
         });
         return;
       }
@@ -331,7 +332,7 @@ export function LoginScreen({
       if (data.sessionToken) {
         setApiSessionToken(data.sessionToken);
         onAuthenticated({
-          user: fbUser,
+          user: freshUser,
           role: 'user',
           sessionToken: data.sessionToken,
         });
@@ -381,7 +382,7 @@ export function LoginScreen({
     setLoading(true);
     setError('');
     try {
-      const idToken = await pendingOtp.firebaseUser.getIdToken(true);
+      const { user: freshUser, idToken } = await refreshFirebaseUserAndToken(pendingOtp.firebaseUser);
       const deviceId = getOrCreateDeviceId();
       const deviceLabel = getDeviceLabel();
 
@@ -402,10 +403,9 @@ export function LoginScreen({
       }
 
       setApiSessionToken(data.sessionToken);
-      const user = pendingOtp.firebaseUser;
       setPendingOtp(null);
       onAuthenticated({
-        user,
+        user: freshUser,
         role: 'user',
         sessionToken: data.sessionToken,
       });
@@ -484,7 +484,7 @@ export function LoginScreen({
     setLoading(true);
     setError('');
     try {
-      const idToken = await adminUser.getIdToken(true);
+      const { user: freshAdmin, idToken } = await refreshFirebaseUserAndToken(adminUser);
       const deviceId = getOrCreateDeviceId();
       const deviceLabel = getDeviceLabel();
       const res = await apiFetch('/api/admin/setup-pin', {
@@ -502,11 +502,11 @@ export function LoginScreen({
         throw new Error(data?.error || '');
       }
       if (data.pinHash && data.pinSalt) {
-        await saveAdminPinFirestore(adminUser.uid, data.pinHash, data.pinSalt).catch(() => {});
+        await saveAdminPinFirestore(freshAdmin.uid, data.pinHash, data.pinSalt).catch(() => {});
       }
       setApiSessionToken(data.sessionToken);
       onAuthenticated({
-        user: adminUser,
+        user: freshAdmin,
         role: 'admin',
         sessionToken: data.sessionToken,
       });
@@ -530,7 +530,7 @@ export function LoginScreen({
     setLoading(true);
     setError('');
     try {
-      const idToken = await adminUser.getIdToken(true);
+      const { user: freshAdmin, idToken } = await refreshFirebaseUserAndToken(adminUser);
       const deviceId = getOrCreateDeviceId();
       const deviceLabel = getDeviceLabel();
       const res = await apiFetch('/api/admin/verify-pin', {
@@ -552,7 +552,7 @@ export function LoginScreen({
       }
       setApiSessionToken(data.sessionToken);
       onAuthenticated({
-        user: adminUser,
+        user: freshAdmin,
         role: 'admin',
         sessionToken: data.sessionToken,
       });

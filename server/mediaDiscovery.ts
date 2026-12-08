@@ -3,6 +3,7 @@ import { createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { gunzipSync, inflateRawSync } from 'node:zlib';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { decryptVidZeeCiphertext } from './vidzeeDecoder.ts';
+import { buildStreamProxyUrl, registerAllowedStreamUrl } from './streamAllowlist.ts';
 import type {
   DiscoveredMediaPayload,
   EpisodeItem,
@@ -3171,9 +3172,7 @@ async function resolveOkRuDirectStreams(params: {
       if (verified) {
         out.push({
           title: `المصدر العربي · ${verified.qualityLabel}`,
-          url: `/api/stream/hls?url=${encodeURIComponent(verified.cleanUrl)}&ref=${encodeURIComponent(
-            'https://ok.ru/'
-          )}`,
+          url: buildStreamProxyUrl('hls', verified.cleanUrl, 'https://ok.ru/'),
           sourceType: 'video',
           subtitleLabel,
           providerName: 'NYXO Arabic HLS',
@@ -3201,7 +3200,7 @@ async function resolveOkRuDirectStreams(params: {
         const qLabel = `${h}p`;
         out.push({
           title: `المصدر العربي · ${qLabel}`,
-          url: `/api/stream/mp4?url=${encodeURIComponent(preferredMp4.url)}&ref=none`,
+          url: buildStreamProxyUrl('mp4', preferredMp4.url, 'none'),
           sourceType: 'video',
           subtitleLabel,
           providerName: 'NYXO Arabic Direct',
@@ -3408,9 +3407,7 @@ async function fetchMySeedArabicDirectStreams(params: {
             seenUrls.add(mp4Url);
             results.push({
               title: `المصدر العربي · ${qLabel}`,
-              url: `/api/stream/mp4?url=${encodeURIComponent(mp4Url)}&ref=${
-                usedRef === 'none' ? 'none' : encodeURIComponent(usedRef)
-              }`,
+              url: buildStreamProxyUrl('mp4', mp4Url, usedRef),
               sourceType: 'video',
               subtitleLabel,
               providerName: 'NYXO Arabic Direct',
@@ -3481,9 +3478,7 @@ async function fetchMySeedArabicDirectStreams(params: {
             seenUrls.add(verified.cleanUrl);
             results.push({
               title: `المصدر العربي · ${verified.qualityLabel}`,
-              url: `/api/stream/hls?url=${encodeURIComponent(verified.cleanUrl)}&ref=${encodeURIComponent(
-                `${origin}/`
-              )}`,
+              url: buildStreamProxyUrl('hls', verified.cleanUrl, `${origin}/`),
               sourceType: 'video',
               subtitleLabel,
               providerName: 'NYXO Arabic HLS',
@@ -3682,9 +3677,7 @@ async function findArabicDailymotionHlsSources(params: {
       if (!resolved) return null;
       return {
         title: `مصدر عربي بديل ${idx + 1} · ${resolved.qualityLabel}`,
-        url: `/api/stream/hls?url=${encodeURIComponent(resolved.hlsUrl)}&ref=${encodeURIComponent(
-          'https://www.dailymotion.com/'
-        )}`,
+        url: buildStreamProxyUrl('hls', resolved.hlsUrl, 'https://www.dailymotion.com/'),
         sourceType: 'video' as SourceType,
         subtitleLabel: 'النسخة الأصلية (عربي)',
         providerName: 'NYXO Arabic Backup',
@@ -6032,6 +6025,9 @@ async function verifyDirectM3u8Stream(
       return null;
     }
 
+    registerAllowedStreamUrl(cleanUrl);
+    registerAllowedStreamUrl(subPlaylistBase);
+
     // Must verify actual segment 0 binary bytes (rejects "Invalid encrypted URL" text errors & 70-byte 1x1 PNG placeholders!)
     const segUri = subPlaylistText
       .split(/\r?\n/)
@@ -6042,9 +6038,11 @@ async function verifyDirectM3u8Stream(
     let probedAudioLangs = hlsMediaAudioLangs;
     const probeChunks: Buffer[] = [];
     const absSegUrl = new URL(segUri, subPlaylistBase).toString();
+    registerAllowedStreamUrl(absSegUrl);
     const mapUriMatch = subPlaylistText.match(/#EXT-X-MAP:URI=(["'])([^"']+)\1/i);
     if (mapUriMatch) {
       const absMapUrl = new URL(mapUriMatch[2], subPlaylistBase).toString();
+      registerAllowedStreamUrl(absMapUrl);
       if (absMapUrl.split('#')[0] !== absSegUrl.split('#')[0]) {
         try {
           const mapRes = await fetch(absMapUrl, {
@@ -6259,7 +6257,7 @@ async function fetchVidZeeDirectHlsStreams(params: {
   const live = verifiedList.filter((x): x is NonNullable<typeof x> => Boolean(x));
   return live.map((item, idx) => ({
     title: idx === 0 ? `المصدر الأفضل · ${item.qualityLabel}` : `مصدر بديل · ${item.qualityLabel}`,
-    url: `/api/stream/hls?url=${encodeURIComponent(item.cleanUrl)}&ref=${encodeURIComponent(item.referer)}`,
+    url: buildStreamProxyUrl('hls', item.cleanUrl, item.referer),
     sourceType: 'video',
     subtitleLabel,
     providerName: 'NYXO Direct HLS',
@@ -6342,9 +6340,7 @@ async function fetch2EmbedDirectHlsStreams(params: {
       if (!verified) continue;
       results.push({
         title: `مصدر مباشر · ${verified.qualityLabel}`,
-        url: `/api/stream/hls?url=${encodeURIComponent(verified.cleanUrl)}&ref=${encodeURIComponent(
-          'https://2vcdn.skin/'
-        )}`,
+        url: buildStreamProxyUrl('hls', verified.cleanUrl, 'https://2vcdn.skin/'),
         sourceType: 'video',
         subtitleLabel,
         providerName: 'NYXO Direct HLS',
@@ -6430,6 +6426,9 @@ async function getVidNestRuntimeConfig(forceRefresh = false): Promise<{
           );
           if (workerMatches.length > 0) {
             workers = workerMatches;
+            for (const workerOrigin of workerMatches) {
+              registerAllowedStreamUrl(workerOrigin);
+            }
           }
           if (apiMatch) {
             for (const sm of js.matchAll(/["']([A-Za-z0-9_]{40,52})["']/g)) {
@@ -6739,9 +6738,7 @@ async function fetchVidNestDirectHlsStreams(params: {
   const live = verifiedList.filter((x): x is NonNullable<typeof x> => Boolean(x));
   return live.map((item, idx) => ({
     title: `مصدر مباشر · ${item.qualityLabel}`,
-    url: `/api/stream/hls?url=${encodeURIComponent(item.cleanUrl)}&ref=${encodeURIComponent(
-      item.referer
-    )}`,
+    url: buildStreamProxyUrl('hls', item.cleanUrl, item.referer),
     sourceType: 'video',
     subtitleLabel,
     providerName: item.providerTag,
@@ -6894,7 +6891,7 @@ async function findArabicArchiveOrgStreams(params: {
         return [
           {
             title: `الأرشيف المباشر · ${qLabel}`,
-            url: `/api/stream/mp4?url=${encodeURIComponent(rawMp4)}&ref=none`,
+            url: buildStreamProxyUrl('mp4', rawMp4, 'none'),
             sourceType: 'video',
             subtitleLabel,
             providerName: 'NYXO Arabic Archive',

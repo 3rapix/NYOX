@@ -68,13 +68,65 @@ export interface FirestoreErrorInfo {
   };
 }
 
+export function extractFirestoreErrorDetails(error: unknown): {
+  code: string;
+  message: string;
+} {
+  const rawCode =
+    error && typeof error === 'object' && 'code' in error && typeof (error as any).code === 'string'
+      ? String((error as any).code).trim()
+      : '';
+  const rawMessage = error instanceof Error ? error.message : String(error || '');
+
+  let parsedMsg = rawMessage;
+  if (rawMessage.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(rawMessage) as Partial<FirestoreErrorInfo>;
+      if (typeof parsed?.error === 'string' && parsed.error) {
+        parsedMsg = parsed.error;
+      }
+    } catch {
+      // keep rawMessage
+    }
+  }
+
+  let code = rawCode;
+  if (!code) {
+    if (/Missing or insufficient permissions|PERMISSION_DENIED/i.test(parsedMsg)) {
+      code = 'permission-denied';
+    } else if (/unauthenticated|UNAUTHENTICATED/i.test(parsedMsg)) {
+      code = 'unauthenticated';
+    } else if (/unavailable|offline|network/i.test(parsedMsg)) {
+      code = 'unavailable';
+    } else {
+      code = 'unknown';
+    }
+  }
+
+  return {
+    code,
+    message: parsedMsg || 'Firestore error',
+  };
+}
+
+export async function refreshFirebaseUserAndToken(
+  fbUser: User
+): Promise<{ user: User; idToken: string }> {
+  await fbUser.reload().catch(() => {});
+  const current =
+    auth.currentUser && auth.currentUser.uid === fbUser.uid ? auth.currentUser : fbUser;
+  const idToken = await current.getIdToken(true).catch(() => current.getIdToken());
+  return { user: current, idToken };
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null
 ): never {
+  const details = extractFirestoreErrorDetails(error);
   const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
+    error: details.message,
     authInfo: {
       userId: auth.currentUser?.uid,
       email: auth.currentUser?.email,
@@ -91,7 +143,9 @@ export function handleFirestoreError(
     path,
   };
   console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+  const wrapped = new Error(JSON.stringify(errInfo)) as Error & { code?: string };
+  wrapped.code = details.code;
+  throw wrapped;
 }
 
 async function testConnection() {
@@ -615,7 +669,20 @@ export function subscribeUserLibrary(
       onUpdate(items);
     },
     (error) => {
-      if (onError) onError(error as Error);
+      if (onError) {
+        const details = extractFirestoreErrorDetails(error);
+        console.error(
+          'Firestore Error: ',
+          JSON.stringify({
+            error: details.message,
+            code: details.code,
+            operationType: OperationType.LIST,
+            path,
+          })
+        );
+        onError(error as Error);
+        return;
+      }
       handleFirestoreError(error, OperationType.LIST, path);
     }
   );
