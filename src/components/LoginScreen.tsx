@@ -19,8 +19,9 @@ import {
 import {
   auth,
   logSilentActivity,
-  loginUserWithUsername,
-  registerUserWithUsername,
+  loginUserWithEmail,
+  registerUserWithEmail,
+  resetUserPassword,
   saveAdminPinFirestore,
   signInAdminWithGoogle,
   signOutUser,
@@ -50,17 +51,24 @@ interface PendingOtpState {
   firebaseUser: User;
 }
 
-function mapFirebaseAuthError(err: any, lang: AppLang): string {
+function mapFirebaseAuthError(
+  err: any,
+  lang: AppLang,
+  mode: 'login' | 'signup'
+): string {
   const code = String(err?.code || '');
   if (code === 'auth/email-already-in-use') {
-    return t(lang, 'الاسم ده موجود قبل كدا.', 'This username is already taken.');
+    return t(lang, 'البريد الإلكتروني ده مسجل قبل كدا.', 'This email is already in use.');
+  }
+  if (code === 'auth/invalid-email') {
+    return t(lang, 'اكتب بريد إلكتروني صحيح.', 'Enter a valid email address.');
   }
   if (
     code === 'auth/invalid-credential' ||
     code === 'auth/wrong-password' ||
     code === 'auth/user-not-found'
   ) {
-    return t(lang, 'اسم المستخدم أو كلمة المرور غلط.', 'Invalid username or password.');
+    return t(lang, 'البريد الإلكتروني أو كلمة المرور غلط.', 'Invalid email or password.');
   }
   if (code === 'auth/weak-password') {
     return t(
@@ -70,6 +78,13 @@ function mapFirebaseAuthError(err: any, lang: AppLang): string {
     );
   }
   if (code === 'auth/operation-not-allowed') {
+    if (mode === 'login') {
+      return t(
+        lang,
+        'تسجيل الدخول متوقف دلوقتي، جرّب تاني بعد شوية.',
+        'Sign in is currently unavailable. Please try again later.'
+      );
+    }
     return t(
       lang,
       'التسجيل متوقف دلوقتي، جرّب تاني بعد شوية.',
@@ -100,9 +115,11 @@ export function LoginScreen({
 }: LoginScreenProps) {
   const [mode, setMode] = useState<AuthTabMode>(initialMode);
   const [username, setUsername] = useState('');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(initialNotice);
+  const [resetFeedback, setResetFeedback] = useState('');
 
   // 90-second single-use OTP step
   const [pendingOtp, setPendingOtp] = useState<PendingOtpState | null>(null);
@@ -180,10 +197,15 @@ export function LoginScreen({
   const handleSignupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanUser = username.trim().replace(/\s+/g, ' ');
+    const cleanEmail = email.trim().toLowerCase();
     if (cleanUser.length < 3) {
       setError(
         t(lang, 'اسم المستخدم لازم يكون 3 حروف على الأقل.', 'Username must be at least 3 characters.')
       );
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError(t(lang, 'اكتب بريد إلكتروني صحيح.', 'Enter a valid email address.'));
       return;
     }
     if (password.length < 6) {
@@ -195,10 +217,17 @@ export function LoginScreen({
 
     setLoading(true);
     setError('');
+    setResetFeedback('');
     try {
       const deviceId = getOrCreateDeviceId();
       const deviceLabel = getDeviceLabel();
-      const fbUser = await registerUserWithUsername(cleanUser, password, deviceId, deviceLabel);
+      const fbUser = await registerUserWithEmail(
+        cleanUser,
+        cleanEmail,
+        password,
+        deviceId,
+        deviceLabel
+      );
       const idToken = await fbUser.getIdToken();
 
       const res = await apiFetch('/api/auth/register-request', {
@@ -234,7 +263,7 @@ export function LoginScreen({
         firebaseUser: fbUser,
       });
     } catch (err) {
-      setError(mapFirebaseAuthError(err, lang));
+      setError(mapFirebaseAuthError(err, lang, 'signup'));
     } finally {
       setLoading(false);
     }
@@ -242,18 +271,20 @@ export function LoginScreen({
 
   const handleReturningLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanUser = username.trim().replace(/\s+/g, ' ');
-    if (!cleanUser || !password) {
-      setError(t(lang, 'اكتب اسم المستخدم وكلمة المرور.', 'Enter username and password.'));
+    const cleanEmail = email.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || !password) {
+      setError(t(lang, 'اكتب البريد الإلكتروني وكلمة المرور.', 'Enter email and password.'));
       return;
     }
 
     setLoading(true);
     setError('');
+    setResetFeedback('');
     try {
       const deviceId = getOrCreateDeviceId();
       const deviceLabel = getDeviceLabel();
-      const fbUser = await loginUserWithUsername(cleanUser, password, deviceId, deviceLabel);
+      const fbUser = await loginUserWithEmail(cleanEmail, password, deviceId, deviceLabel);
+      const displayUser = (fbUser.displayName || cleanEmail.split('@')[0] || 'user').trim();
       const idToken = await fbUser.getIdToken();
 
       const res = await apiFetch('/api/auth/login-check', {
@@ -261,7 +292,7 @@ export function LoginScreen({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           idToken,
-          username: cleanUser,
+          username: displayUser,
           deviceId,
           deviceLabel,
         }),
@@ -279,7 +310,7 @@ export function LoginScreen({
         if (data.requestType === 'new_device') {
           void logSilentActivity({
             uid: fbUser.uid,
-            username: cleanUser,
+            username: displayUser,
             eventType: 'new_device_attempt',
             summary: `Blocked login from unrecognized device (${deviceLabel})`,
             deviceId,
@@ -289,7 +320,7 @@ export function LoginScreen({
         setOtpCode('');
         setPendingOtp({
           challengeId: data.challengeId,
-          username: data.username || cleanUser,
+          username: data.username || displayUser,
           requestType: data.requestType === 'new_device' ? 'new_device' : 'signup',
           expiresAt: Number(data.expiresAt) || Date.now() + 90_000,
           firebaseUser: fbUser,
@@ -306,7 +337,33 @@ export function LoginScreen({
         });
       }
     } catch (err) {
-      setError(mapFirebaseAuthError(err, lang));
+      setError(mapFirebaseAuthError(err, lang, 'login'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleForgotPassword = async () => {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError(t(lang, 'اكتب بريدك الإلكتروني الأول عشان نبعتلك الرابط.', 'Enter your email address first.'));
+      setResetFeedback('');
+      return;
+    }
+    setLoading(true);
+    setError('');
+    setResetFeedback('');
+    try {
+      await resetUserPassword(cleanEmail);
+      setResetFeedback(
+        t(
+          lang,
+          'بعتنالك رابط إعادة تعيين كلمة المرور على إيميلك.',
+          'Password reset link sent to your email.'
+        )
+      );
+    } catch (err) {
+      setError(mapFirebaseAuthError(err, lang, 'login'));
     } finally {
       setLoading(false);
     }
@@ -406,7 +463,7 @@ export function LoginScreen({
       setAdminUser(user);
       setAdminPinStep(pinConfigured ? 'verify' : 'setup');
     } catch (err) {
-      setError(mapFirebaseAuthError(err, lang));
+      setError(mapFirebaseAuthError(err, lang, 'login'));
     } finally {
       setLoading(false);
     }
@@ -594,6 +651,7 @@ export function LoginScreen({
                     onClick={() => {
                       setMode(tab.id);
                       setError('');
+                      setResetFeedback('');
                     }}
                     className={`nyxo-ease flex min-h-[48px] items-center justify-center gap-2 rounded-[var(--nyxo-radius-control)] border px-3 py-2.5 text-xs font-bold transition duration-150 ${
                       active
@@ -765,20 +823,37 @@ export function LoginScreen({
               )}
             </div>
           ) : (
-            /* Option 1 & Option 2: Clean Username + Password Form */
+            /* Option 1 & Option 2: Email + Password (+ Display Username on Signup) */
             <form
               onSubmit={mode === 'signup' ? handleSignupSubmit : handleReturningLoginSubmit}
               className="mt-6 w-full space-y-4 text-start"
             >
+              {mode === 'signup' && (
+                <div>
+                  <label className="mb-1.5 block text-xs font-semibold text-neutral-300">
+                    {t(lang, 'اسم المستخدم', 'Username')}
+                  </label>
+                  <input
+                    type="text"
+                    autoComplete="nickname"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    className="min-h-[44px] w-full rounded-[var(--nyxo-radius-control)] border border-white/20 bg-black px-4 text-sm text-white focus:border-white focus:outline-none"
+                    required
+                  />
+                </div>
+              )}
+
               <div>
                 <label className="mb-1.5 block text-xs font-semibold text-neutral-300">
-                  {t(lang, 'اسم المستخدم', 'Username')}
+                  {t(lang, 'البريد الإلكتروني', 'Email')}
                 </label>
                 <input
-                  type="text"
-                  autoComplete="username"
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
+                  type="email"
+                  dir="ltr"
+                  autoComplete="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
                   className="min-h-[44px] w-full rounded-[var(--nyxo-radius-control)] border border-white/20 bg-black px-4 text-sm text-white focus:border-white focus:outline-none"
                   required
                 />
@@ -806,7 +881,24 @@ export function LoginScreen({
                 {loading && <Loader2 className="h-4 w-4 animate-spin" />}
                 <span>{t(lang, 'تسجيل الدخول', 'Sign In')}</span>
               </button>
+
+              {mode === 'returning' && (
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={handleForgotPassword}
+                  className="w-full pt-1 text-center text-xs text-neutral-400 underline-offset-4 hover:text-white hover:underline disabled:opacity-50"
+                >
+                  {t(lang, 'نسيت كلمة المرور؟', 'Forgot password?')}
+                </button>
+              )}
             </form>
+          )}
+
+          {resetFeedback && (
+            <div className="mt-4 w-full rounded-[var(--nyxo-radius-control)] border border-white/25 bg-black px-4 py-2.5 text-xs text-white">
+              {resetFeedback}
+            </div>
           )}
 
           {error && (

@@ -1,6 +1,11 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+
 /**
  * Phase 0 Adversarial Rules Test Specification (Dirty Dozen)
- * Run against Firebase Emulator Suite (`@firebase/rules-unit-testing`) when emulator is configured.
+ * Run against Firebase Emulator Suite (`@firebase/rules-unit-testing`) when emulator is configured,
+ * and static invariant checks via `npm test`.
  */
 
 export interface SecurityAssertionCase {
@@ -37,7 +42,7 @@ export const DIRTY_DOZEN_CASES: SecurityAssertionCase[] = [
     name: 'Regular user cannot self-assign role=admin or status=approved on profile create',
     actor: {
       uid: 'user_attacker_1',
-      email: 'u_0123456789abcdef@users.nyxo.local',
+      email: 'attacker@example.com',
       email_verified: false,
       sign_in_provider: 'password',
     },
@@ -47,7 +52,7 @@ export const DIRTY_DOZEN_CASES: SecurityAssertionCase[] = [
       uid: 'user_attacker_1',
       username: 'attacker',
       displayName: 'attacker',
-      email: 'u_0123456789abcdef@users.nyxo.local',
+      email: 'attacker@example.com',
       role: 'admin',
       status: 'approved',
       trustedDeviceCount: 1,
@@ -61,7 +66,7 @@ export const DIRTY_DOZEN_CASES: SecurityAssertionCase[] = [
     name: 'Regular user cannot self-modify trustedDeviceIds or status on profile update',
     actor: {
       uid: 'user_alice',
-      email: 'u_aaaaaaaaaaaaaaaa@users.nyxo.local',
+      email: 'alice@example.com',
       email_verified: false,
       sign_in_provider: 'password',
     },
@@ -78,7 +83,7 @@ export const DIRTY_DOZEN_CASES: SecurityAssertionCase[] = [
     name: 'Regular user cannot read another user profile (PII isolation)',
     actor: {
       uid: 'user_alice',
-      email: 'u_aaaaaaaaaaaaaaaa@users.nyxo.local',
+      email: 'alice@example.com',
       email_verified: false,
       sign_in_provider: 'password',
     },
@@ -91,7 +96,7 @@ export const DIRTY_DOZEN_CASES: SecurityAssertionCase[] = [
     name: 'Regular user cannot list /users collection',
     actor: {
       uid: 'user_alice',
-      email: 'u_aaaaaaaaaaaaaaaa@users.nyxo.local',
+      email: 'alice@example.com',
       email_verified: false,
       sign_in_provider: 'password',
     },
@@ -104,7 +109,7 @@ export const DIRTY_DOZEN_CASES: SecurityAssertionCase[] = [
     name: 'Shadow ghost field rejected on /users/{uid}/library/{mediaId}',
     actor: {
       uid: 'user_alice',
-      email: 'u_aaaaaaaaaaaaaaaa@users.nyxo.local',
+      email: 'alice@example.com',
       email_verified: false,
       sign_in_provider: 'password',
     },
@@ -125,7 +130,7 @@ export const DIRTY_DOZEN_CASES: SecurityAssertionCase[] = [
     name: 'Orphaned season document without parent library doc rejected',
     actor: {
       uid: 'user_alice',
-      email: 'u_aaaaaaaaaaaaaaaa@users.nyxo.local',
+      email: 'alice@example.com',
       email_verified: false,
       sign_in_provider: 'password',
     },
@@ -148,7 +153,7 @@ export const DIRTY_DOZEN_CASES: SecurityAssertionCase[] = [
     name: 'Invalid document ID characters rejected by isValidId()',
     actor: {
       uid: 'user_alice',
-      email: 'u_aaaaaaaaaaaaaaaa@users.nyxo.local',
+      email: 'alice@example.com',
       email_verified: false,
       sign_in_provider: 'password',
     },
@@ -162,7 +167,7 @@ export const DIRTY_DOZEN_CASES: SecurityAssertionCase[] = [
     name: 'Backdated client timestamp rejected on /activity_logs',
     actor: {
       uid: 'user_alice',
-      email: 'u_aaaaaaaaaaaaaaaa@users.nyxo.local',
+      email: 'alice@example.com',
       email_verified: false,
       sign_in_provider: 'password',
     },
@@ -183,7 +188,7 @@ export const DIRTY_DOZEN_CASES: SecurityAssertionCase[] = [
     name: 'Regular user cannot list or read /activity_logs',
     actor: {
       uid: 'user_alice',
-      email: 'u_aaaaaaaaaaaaaaaa@users.nyxo.local',
+      email: 'alice@example.com',
       email_verified: false,
       sign_in_provider: 'password',
     },
@@ -196,7 +201,7 @@ export const DIRTY_DOZEN_CASES: SecurityAssertionCase[] = [
     name: 'Regular user cannot read or overwrite /admin/security',
     actor: {
       uid: 'user_alice',
-      email: 'u_aaaaaaaaaaaaaaaa@users.nyxo.local',
+      email: 'alice@example.com',
       email_verified: false,
       sign_in_provider: 'password',
     },
@@ -215,7 +220,7 @@ export const DIRTY_DOZEN_CASES: SecurityAssertionCase[] = [
     name: 'Banned user blocked from creating or updating library media',
     actor: {
       uid: 'user_banned',
-      email: 'u_bbbbbbbbbbbbbbbb@users.nyxo.local',
+      email: 'banned@example.com',
       email_verified: false,
       sign_in_provider: 'password',
     },
@@ -235,7 +240,7 @@ export const DIRTY_DOZEN_CASES: SecurityAssertionCase[] = [
     name: 'Regular user cannot read or list /pending_otps even for their own uid',
     actor: {
       uid: 'user_alice',
-      email: 'u_aaaaaaaaaaaaaaaa@users.nyxo.local',
+      email: 'alice@example.com',
       email_verified: false,
       sign_in_provider: 'password',
     },
@@ -244,3 +249,29 @@ export const DIRTY_DOZEN_CASES: SecurityAssertionCase[] = [
     expected: 'PERMISSION_DENIED',
   },
 ];
+
+describe('Firestore security rules specification', () => {
+  const rulesText = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+
+  it('defines all Dirty Dozen adversarial denial cases', () => {
+    expect(DIRTY_DOZEN_CASES.length).toBeGreaterThanOrEqual(12);
+    for (const c of DIRTY_DOZEN_CASES) {
+      expect(c.expected).toBe('PERMISSION_DENIED');
+      expect(c.path.startsWith('/')).toBe(true);
+    }
+  });
+
+  it('requires email_verified == true in isVerifiedMember without synthetic domain pattern', () => {
+    const match = rulesText.match(/function isVerifiedMember\(\)\s*\{([\s\S]*?)\}/);
+    expect(match).not.toBeNull();
+    expect(match![1]).toContain('request.auth.token.email_verified == true');
+    expect(match![1]).not.toContain('users\\\\.nyxo\\\\.local');
+  });
+
+  it('enforces default-deny catch-all and admin-only pending_otps / activity_logs reads', () => {
+    expect(rulesText).toContain('allow read, write: if false;');
+    expect(rulesText).toMatch(/match \/pending_otps\/\{otpId\}[\s\S]*?allow get:\s*if isValidId\(otpId\) && isAdmin\(\)/);
+    expect(rulesText).toMatch(/match \/activity_logs\/\{logId\}[\s\S]*?allow list:\s*if isAdmin\(\)/);
+  });
+});
+

@@ -128,8 +128,27 @@ export interface AuthenticatedContext {
 const activeOtpChallenges = new Map<string, OtpChallenge>();
 const burnedOtpJtis = new Map<string, number>();
 
-function loadVault(): SecurityVault {
+function getRequiredEnvSessionSecret(): string {
   const envSecret = (process.env.SESSION_SECRET || '').trim();
+  if (!envSecret) {
+    if (IS_SERVERLESS_RUNTIME || process.env.NODE_ENV === 'production') {
+      throw new Error(
+        'FATAL: SESSION_SECRET environment variable is required in production/serverless runtime.'
+      );
+    }
+    console.warn(
+      '[NYXO Security] SESSION_SECRET is not set. Set SESSION_SECRET in environment variables before deploying.'
+    );
+  }
+  return envSecret;
+}
+
+function getEnvAdminPin(): string {
+  return (process.env.ADMIN_PIN || '').trim();
+}
+
+function loadVault(): SecurityVault {
+  const envSecret = getRequiredEnvSessionSecret();
   try {
     if (fs.existsSync(VAULT_FILE)) {
       const raw = fs.readFileSync(VAULT_FILE, 'utf8');
@@ -246,6 +265,9 @@ process.once('SIGINT', () => {
 
 function getSigningKey(): string {
   const envSecret = (process.env.SESSION_SECRET || '').trim();
+  if (!envSecret && (IS_SERVERLESS_RUNTIME || process.env.NODE_ENV === 'production')) {
+    throw new Error('SESSION_SECRET environment variable is required');
+  }
   return envSecret || vault.sessionSecret;
 }
 
@@ -1816,7 +1838,7 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
       return;
     }
 
-    const envPin = (process.env.ADMIN_PIN || '').trim();
+    const envPin = getEnvAdminPin();
     if (envPin) {
       res.json({ configured: true, source: 'env' });
       return;
@@ -1847,7 +1869,7 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
       res.status(403).json({ error: 'غير مصرح بإعداد PIN الإدارة.' });
       return;
     }
-    if ((process.env.ADMIN_PIN || '').trim() || vault.adminPinHash) {
+    if (getEnvAdminPin() || vault.adminPinHash) {
       res.status(409).json({ error: 'PIN الإدارة مُعد بالفعل.' });
       return;
     }
@@ -1919,7 +1941,7 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
       return;
     }
 
-    const envPin = (process.env.ADMIN_PIN || '').trim();
+    const envPin = getEnvAdminPin();
     let pinValid = false;
     if (envPin) {
       pinValid = verifyPlainPinMatch(pin, envPin);

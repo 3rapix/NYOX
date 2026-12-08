@@ -3,6 +3,8 @@ import {
   createUserWithEmailAndPassword,
   getAuth,
   GoogleAuthProvider,
+  sendEmailVerification,
+  sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -141,88 +143,92 @@ export interface ActivityLogRecord {
   createdAt?: unknown;
 }
 
-export async function usernameToInternalEmail(username: string): Promise<string> {
-  const normalized = username.trim().toLowerCase();
-  const data = new TextEncoder().encode(normalized);
-  const digest = await window.crypto.subtle.digest('SHA-256', data);
-  const hex = Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('')
-    .slice(0, 16);
-  return `u_${hex}@users.nyxo.local`;
-}
-
-export async function registerUserWithUsername(
+export async function registerUserWithEmail(
   username: string,
+  email: string,
   password: string,
   deviceId: string,
   deviceLabel: string
 ): Promise<User> {
   const cleanUser = username.trim().replace(/\s+/g, ' ').slice(0, 40);
-  const internalEmail = await usernameToInternalEmail(cleanUser);
-  const cred = await createUserWithEmailAndPassword(auth, internalEmail, password);
+  const cleanEmail = email.trim().toLowerCase();
+  const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
   await updateProfile(cred.user, { displayName: cleanUser }).catch(() => {});
+  await sendEmailVerification(cred.user).catch(() => {});
 
-  const ref = doc(db, 'users', cred.user.uid);
-  await setDoc(ref, {
-    uid: cred.user.uid,
-    username: cleanUser.slice(0, 64),
-    displayName: cleanUser.slice(0, 120),
-    email: internalEmail,
-    photoURL: '',
-    role: 'user',
-    status: 'pending',
-    trustedDeviceCount: 0,
-    trustedDeviceIds: [],
-    trustedDeviceLabels: [],
-    lastDeviceId: deviceId.slice(0, 128),
-    lastDeviceLabel: deviceLabel.slice(0, 160),
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-  return cred.user;
-}
-
-export async function loginUserWithUsername(
-  username: string,
-  password: string,
-  deviceId: string,
-  deviceLabel: string
-): Promise<User> {
-  const cleanUser = username.trim().replace(/\s+/g, ' ').slice(0, 40);
-  const internalEmail = await usernameToInternalEmail(cleanUser);
-  const cred = await signInWithEmailAndPassword(auth, internalEmail, password);
-  try {
+  if (cred.user.emailVerified) {
     const ref = doc(db, 'users', cred.user.uid);
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      await setDoc(ref, {
-        uid: cred.user.uid,
-        username: cleanUser.slice(0, 64),
-        displayName: cleanUser.slice(0, 120),
-        email: internalEmail,
-        photoURL: '',
-        role: 'user',
-        status: 'pending',
-        trustedDeviceCount: 0,
-        trustedDeviceIds: [],
-        trustedDeviceLabels: [],
-        lastDeviceId: deviceId.slice(0, 128),
-        lastDeviceLabel: deviceLabel.slice(0, 160),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else if (snap.data()?.status !== 'banned') {
-      await updateDoc(ref, {
-        lastDeviceId: deviceId.slice(0, 128),
-        lastDeviceLabel: deviceLabel.slice(0, 160),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch {
-    // non-fatal if banned user tries updating telemetry; server login-check enforces ban strictly
+    await setDoc(ref, {
+      uid: cred.user.uid,
+      username: cleanUser.slice(0, 64),
+      displayName: cleanUser.slice(0, 120),
+      email: cleanEmail.slice(0, 200),
+      photoURL: '',
+      role: 'user',
+      status: 'pending',
+      trustedDeviceCount: 0,
+      trustedDeviceIds: [],
+      trustedDeviceLabels: [],
+      lastDeviceId: deviceId.slice(0, 128),
+      lastDeviceLabel: deviceLabel.slice(0, 160),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
   }
   return cred.user;
+}
+
+export async function loginUserWithEmail(
+  email: string,
+  password: string,
+  deviceId: string,
+  deviceLabel: string
+): Promise<User> {
+  const cleanEmail = email.trim().toLowerCase();
+  const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+  if (cred.user.emailVerified) {
+    try {
+      const ref = doc(db, 'users', cred.user.uid);
+      const snap = await getDoc(ref);
+      const fallbackName = (
+        cred.user.displayName ||
+        cleanEmail.split('@')[0] ||
+        'user'
+      ).slice(0, 64);
+      if (!snap.exists()) {
+        await setDoc(ref, {
+          uid: cred.user.uid,
+          username: fallbackName,
+          displayName: fallbackName.slice(0, 120),
+          email: cleanEmail.slice(0, 200),
+          photoURL: '',
+          role: 'user',
+          status: 'pending',
+          trustedDeviceCount: 0,
+          trustedDeviceIds: [],
+          trustedDeviceLabels: [],
+          lastDeviceId: deviceId.slice(0, 128),
+          lastDeviceLabel: deviceLabel.slice(0, 160),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else if (snap.data()?.status !== 'banned') {
+        await updateDoc(ref, {
+          lastDeviceId: deviceId.slice(0, 128),
+          lastDeviceLabel: deviceLabel.slice(0, 160),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch {
+      // non-fatal if banned user tries updating telemetry; server login-check enforces ban strictly
+    }
+  }
+  return cred.user;
+}
+
+export async function resetUserPassword(email: string): Promise<void> {
+  const cleanEmail = email.trim().toLowerCase();
+  await sendPasswordResetEmail(auth, cleanEmail);
 }
 
 const googleProvider = new GoogleAuthProvider();
@@ -292,6 +298,7 @@ export async function upsertUserProfile(
   deviceLabel = '',
   verifiedAdmin = false
 ): Promise<void> {
+  if (!user.emailVerified && !verifiedAdmin) return;
   const path = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
   try {

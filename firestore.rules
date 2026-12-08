@@ -28,14 +28,8 @@ service cloud.firestore {
     }
 
     function isVerifiedMember() {
-      return request.auth != null && (
-        request.auth.token.email_verified == true
-        || (
-          request.auth.token.firebase.sign_in_provider == 'password'
-          && request.auth.token.email is string
-          && request.auth.token.email.matches('^u_[a-f0-9]{16}@users\\.nyxo\\.local$')
-        )
-      );
+      return request.auth != null
+        && request.auth.token.email_verified == true;
     }
 
     function isSignedIn() {

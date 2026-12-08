@@ -163,6 +163,26 @@ export function parseSafeExternalHttpUrl(rawUrl: string): URL | null {
   return parsedUrl;
 }
 
+// Any new CDN hosts must be added to this list before /api/stream/hls or /api/stream/mp4 can proxy them.
+const ALLOWED_UPSTREAM_HOSTS = [
+  'vidzee.wtf',
+  'vidnest.fun',
+  'myseed.tv',
+  '2vcdn.skin',
+  '2embed.cc',
+  'megaplay.buzz',
+  'ok.ru',
+  'dailymotion.com',
+  'archive.org',
+];
+
+function isAllowedUpstream(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/\.$/, '');
+  return ALLOWED_UPSTREAM_HOSTS.some(
+    (entry) => normalized === entry || normalized.endsWith('.' + entry)
+  );
+}
+
 class PayloadTooLargeError extends Error {
   constructor() {
     super('Upstream payload exceeded size limit');
@@ -619,6 +639,10 @@ export function createApiApp(): express.Express {
       res.status(400).send('Invalid stream URL');
       return;
     }
+    if (!isAllowedUpstream(parsedUrl.hostname)) {
+      res.status(403).send('Upstream host is not allowed');
+      return;
+    }
 
     const parsedRef = parseSafeExternalHttpUrl(rawRef);
     const referer = parsedRef ? parsedRef.toString() : 'https://player.vidzee.wtf/';
@@ -791,6 +815,10 @@ export function createApiApp(): express.Express {
     const parsedUrl = parseSafeExternalHttpUrl(rawUrl);
     if (!parsedUrl) {
       res.status(400).send('Invalid MP4 stream URL');
+      return;
+    }
+    if (!isAllowedUpstream(parsedUrl.hostname)) {
+      res.status(403).send('Upstream host is not allowed');
       return;
     }
     const parsedRef = omitReferer ? null : parseSafeExternalHttpUrl(rawRef);
