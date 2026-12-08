@@ -348,7 +348,8 @@ export function createApiApp(): express.Express {
         subtitleLanguage:
           typeof req.body?.subtitleLanguage === 'string' ? req.body.subtitleLanguage.trim().slice(0, 60) : 'مترجم للعربية',
         preferredLang: typeof req.body?.preferredLang === 'string' ? req.body.preferredLang.trim().slice(0, 12) : 'ar',
-        isArabicOrigin: Boolean(req.body?.isArabicOrigin),
+        isArabicOrigin:
+          typeof req.body?.isArabicOrigin === 'boolean' ? req.body.isArabicOrigin : undefined,
         originalLanguage:
           typeof req.body?.originalLanguage === 'string' ? req.body.originalLanguage.trim().slice(0, 12) : undefined,
       });

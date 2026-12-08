@@ -156,7 +156,9 @@ service cloud.firestore {
           'subtitleLanguage', 'posterUrl', 'backdropUrl', 'logoUrl', 'synopsis',
           'rating', 'genres', 'externalId', 'imdbId', 'tmdbId', 'provider', 'hasMoreSeasons',
           'lastWatchedSeason', 'lastWatchedEpisode', 'lastWatchedEpisodeTitle',
-          'lastPositionSeconds', 'lastDurationSeconds', 'createdAt', 'updatedAt'
+          'lastPositionSeconds', 'lastDurationSeconds',
+          'watchStatus', 'order', 'runtimeSeconds', 'addedAt', 'finishedAt',
+          'createdAt', 'updatedAt'
         ])
         && data.id == mediaId
         && isValidId(data.id)
@@ -186,6 +188,11 @@ service cloud.firestore {
         && (!('lastWatchedEpisodeTitle' in data) || (data.lastWatchedEpisodeTitle is string && data.lastWatchedEpisodeTitle.size() <= 240))
         && (data.lastPositionSeconds is int || data.lastPositionSeconds is float) && data.lastPositionSeconds >= 0
         && (data.lastDurationSeconds is int || data.lastDurationSeconds is float) && data.lastDurationSeconds >= 0
+        && (!('watchStatus' in data) || data.watchStatus in ['unwatched', 'watching', 'completed'])
+        && (!('order' in data) || (data.order is int && data.order >= 0 && data.order <= 1000000))
+        && (!('runtimeSeconds' in data) || (data.runtimeSeconds is int && data.runtimeSeconds >= 0 && data.runtimeSeconds <= 5000000))
+        && (!('addedAt' in data) || data.addedAt is timestamp)
+        && (!('finishedAt' in data) || data.finishedAt == null || data.finishedAt is timestamp)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -361,22 +368,44 @@ service cloud.firestore {
           && isOwnerNotBanned(userId)
           && isValidLibraryMedia(incoming(), userId, mediaId)
           && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
+          && incoming().updatedAt == request.time
+          && (!('addedAt' in incoming()) || incoming().addedAt == request.time)
+          && (!('finishedAt' in incoming()) || incoming().finishedAt == null || incoming().finishedAt == request.time);
         allow update: if isValidId(userId) && isValidId(mediaId)
           && isOwnerNotBanned(userId)
           && isValidLibraryMedia(incoming(), userId, mediaId)
           && incoming().id == existing().id
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
+          && (!('addedAt' in existing()) || incoming().addedAt == existing().addedAt)
+          && (!('finishedAt' in incoming().diff(existing()).affectedKeys())
+              || incoming().finishedAt == null
+              || incoming().finishedAt == request.time)
           && incoming().updatedAt == request.time
           && (
             incoming().diff(existing()).affectedKeys().hasOnly([
               'lastWatchedSeason', 'lastWatchedEpisode', 'lastWatchedEpisodeTitle',
-              'lastPositionSeconds', 'lastDurationSeconds', 'updatedAt'
+              'lastPositionSeconds', 'lastDurationSeconds',
+              'watchStatus', 'finishedAt', 'runtimeSeconds', 'updatedAt'
             ])
             || incoming().diff(existing()).affectedKeys().hasOnly([
+              'watchStatus', 'finishedAt', 'order', 'updatedAt'
+            ])
+            || (!('addedAt' in existing())
+              && (!('addedAt' in incoming()) || incoming().addedAt == existing().createdAt)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'watchStatus', 'finishedAt', 'order', 'addedAt', 'updatedAt'
+              ]))
+            || incoming().diff(existing()).affectedKeys().hasOnly([
               'totalSeasons', 'totalEpisodes', 'loadedSeasonsCount',
-              'hasMoreSeasons', 'subtitleLanguage', 'updatedAt'
+              'hasMoreSeasons', 'subtitleLanguage', 'runtimeSeconds', 'updatedAt'
+            ])
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'originalTitle', 'mediaType', 'year',
+              'totalEpisodes', 'totalSeasons', 'loadedSeasonsCount',
+              'subtitleLanguage', 'posterUrl', 'backdropUrl', 'logoUrl', 'synopsis',
+              'rating', 'genres', 'externalId', 'imdbId', 'tmdbId', 'provider',
+              'hasMoreSeasons', 'lastDurationSeconds', 'runtimeSeconds', 'updatedAt'
             ])
           );
         allow delete: if isValidId(userId) && isValidId(mediaId) && isOwnerNotBanned(userId);

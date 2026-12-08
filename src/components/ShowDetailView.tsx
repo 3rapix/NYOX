@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  Check,
   Clapperboard,
   Clock,
   Film,
@@ -9,6 +10,7 @@ import {
   Loader2,
   Play,
   RefreshCw,
+  Sparkles,
   Star,
   Trash2,
   Tv,
@@ -20,6 +22,7 @@ import type {
 } from '../types/media';
 import { formatMinutesLabel, formatPlaybackTime } from '../lib/formatTime';
 import { mediaTypeLabelTranslated, t, type AppLang } from '../lib/i18n';
+import { getEffectiveWatchStatus, watchStatusLabel } from '../lib/watchlist';
 import { MediaPoster } from './MediaPoster';
 
 interface ShowDetailViewProps {
@@ -32,6 +35,8 @@ interface ShowDetailViewProps {
   onFetchRemainingSeasons: (media: LibraryMedia, loadedSeasons: SeasonData[]) => Promise<void>;
   onRefreshEpisodes: (media: LibraryMedia, loadedSeasons: SeasonData[]) => Promise<number>;
   onDeleteMedia: (mediaId: string) => Promise<void>;
+  onToggleDoneOneTap?: (media: LibraryMedia) => void;
+  onEnrichManualMedia?: (media: LibraryMedia) => Promise<boolean>;
 }
 
 const sessionSyncedMediaIds = new Set<string>();
@@ -46,6 +51,8 @@ export function ShowDetailView({
   onFetchRemainingSeasons,
   onRefreshEpisodes,
   onDeleteMedia,
+  onToggleDoneOneTap,
+  onEnrichManualMedia,
 }: ShowDetailViewProps) {
   const canonSeasons = useMemo(
     () =>
@@ -74,10 +81,14 @@ export function ShowDetailView({
   );
   const [isFetchingMore, setIsFetchingMore] = useState(false);
   const [isRefreshingEps, setIsRefreshingEps] = useState(false);
+  const [isEnriching, setIsEnriching] = useState(false);
+  const [enrichNote, setEnrichNote] = useState('');
   const [refreshNote, setRefreshNote] = useState<string>('');
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [logoFailed, setLogoFailed] = useState(false);
   const autoCheckedRef = useRef<string>('');
+  const effectiveStatus = getEffectiveWatchStatus(media);
+  const isCompleted = effectiveStatus === 'completed';
 
   useEffect(() => {
     setLogoFailed(false);
@@ -161,7 +172,22 @@ export function ShowDetailView({
         </button>
 
         <div className="flex flex-wrap items-center gap-2">
-          {media.mediaType !== 'movie' && (
+          {onToggleDoneOneTap && (
+            <button
+              type="button"
+              onClick={() => onToggleDoneOneTap(media)}
+              aria-pressed={isCompleted}
+              className={`nyxo-ease inline-flex min-h-[40px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] px-4 py-2 text-xs font-bold transition ${
+                isCompleted
+                  ? 'bg-[color:var(--nyxo-accent)] text-[color:var(--nyxo-accent-fg)]'
+                  : 'border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] text-[color:var(--nyxo-text)] hover:bg-[color:var(--nyxo-surface-2)]'
+              }`}
+            >
+              <Check className="h-3.5 w-3.5" />
+              <span>{t(lang, 'خلصت', 'Done')}</span>
+            </button>
+          )}
+          {media.mediaType !== 'movie' && seasons.length > 0 && (
             <button
               type="button"
               onClick={handleRefreshEpisodesClick}
@@ -283,6 +309,16 @@ export function ShowDetailView({
                 )}
                 <span aria-hidden="true">·</span>
                 <span>{media.subtitleLanguage}</span>
+                {typeof media.order === 'number' && media.order > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono-tabular">#{media.order}</span>
+                  </>
+                )}
+                <span aria-hidden="true">·</span>
+                <span className="font-semibold text-[color:var(--nyxo-text)]">
+                  {watchStatusLabel(effectiveStatus, lang)}
+                </span>
               </div>
 
               {media.synopsis && (
@@ -350,6 +386,54 @@ export function ShowDetailView({
           </div>
         </div>
       </section>
+
+      {/* Hydrate metadata & episodes for manually added / bulk-imported items */}
+      {!isLoadingSeasons && seasons.length === 0 && onEnrichManualMedia && (
+        <div className="flex flex-wrap items-center justify-between gap-4 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] px-5 py-4">
+          <div className="flex items-start gap-3">
+            <Sparkles className="mt-0.5 h-5 w-5 shrink-0 text-[color:var(--nyxo-accent)]" />
+            <div className="space-y-0.5">
+              <p className="text-sm font-bold text-[color:var(--nyxo-text)]">
+                {t(lang, 'عمل مضاف يدوياً — بدون بوستر أو حلقات محفوظة بعد', 'Manually added entry — metadata & episodes not loaded yet')}
+              </p>
+              <p className="text-xs text-[color:var(--nyxo-text-muted)]">
+                {enrichNote ||
+                  t(
+                    lang,
+                    'يمكنك تشغيل المشاهدة مباشرة أو جلب البوستر والتفاصيل تلقائياً.',
+                    'You can start playback directly or fetch poster & episode metadata automatically.'
+                  )}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={isEnriching}
+            onClick={async () => {
+              setIsEnriching(true);
+              setEnrichNote('');
+              try {
+                const ok = await onEnrichManualMedia(media);
+                if (!ok) {
+                  setEnrichNote(t(lang, 'لم نعثر على تطابق تلقائي، يمكنك المشاهدة مباشرة.', 'No automatic match found; you can still play directly.'));
+                }
+              } finally {
+                setIsEnriching(false);
+              }
+            }}
+            className="nyxo-ease inline-flex min-h-[40px] items-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-4 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] disabled:opacity-60 whitespace-nowrap"
+          >
+            {isEnriching ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>{t(lang, 'جاري الجلب...', 'Fetching...')}</span>
+              </>
+            ) : (
+              <span>{t(lang, 'جلب البوستر والتفاصيل تلقائياً', 'Fetch Metadata Automatically')}</span>
+            )}
+          </button>
+        </div>
+      )}
 
       {/* Remaining Seasons Prompt */}
       {media.hasMoreSeasons && (

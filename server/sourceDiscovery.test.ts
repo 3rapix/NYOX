@@ -1,7 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  buildMySeedSearchVariants,
   clearTitleSourcesCacheForTest,
   findWatchSourcesWithStatus,
+  isStrictArabicWorkMatch,
   mergeVerifiedDirectStreams,
   type FindWatchSourcesParams,
 } from './mediaDiscovery';
@@ -59,6 +61,11 @@ describe('findWatchSourcesWithStatus (caching, retry, upstream failure distincti
 
   beforeEach(() => {
     clearTitleSourcesCacheForTest();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
   it('retries once after short backoff on a zero result and succeeds when retry finds sources', async () => {
@@ -125,4 +132,74 @@ describe('findWatchSourcesWithStatus (caching, retry, upstream failure distincti
     expect(genuineZero.sources).toHaveLength(0);
     expect(genuineZero.upstreamFailed).toBe(false);
   });
+
+  it('does not short-circuit Arabic titles when isArabicOrigin is false and no IMDb/TMDB ID exists', async () => {
+    const calledUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      calledUrls.push(url);
+      if (url.includes('api.dailymotion.com/videos')) {
+        return new Response(
+          JSON.stringify({
+            list: [{ id: 'x9testar', title: 'فيلم تيتو بطولة احمد السقا كامل', duration: 7100 }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.includes('dailymotion.com/player/metadata/video/x9testar')) {
+        return new Response(
+          JSON.stringify({
+            qualities: { auto: [{ url: 'https://proxy.dailymotion.example/stream.m3u8' }] },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.includes('proxy.dailymotion.example/stream.m3u8')) {
+        return new Response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720\nseg.m3u8\n', {
+          status: 200,
+        });
+      }
+      if (url.includes('archive.org/advancedsearch.php')) {
+        return new Response(JSON.stringify({ response: { docs: [] } }), { status: 200 });
+      }
+      if (url.includes('m.myseed.tv') || url.includes('a.asd.homes') || url.includes('arabseed.show')) {
+        return new Response('<html><title>MySeed</title></html>', { status: 200 });
+      }
+      return new Response('', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await findWatchSourcesWithStatus(
+      {
+        title: 'تيتو',
+        mediaType: 'movie',
+        imdbId: '',
+        tmdbId: '',
+        externalId: 'manual_movie_1',
+        seasonNumber: 1,
+        episodeNumber: 1,
+        subtitleLanguage: 'مترجم للعربية',
+        isArabicOrigin: false,
+      },
+      { retryBackoffMs: 1 }
+    );
+
+    expect(calledUrls.some((u) => u.includes('dailymotion.com') || u.includes('archive.org'))).toBe(true);
+    expect(result.sources.length).toBeGreaterThan(0);
+    expect(result.sources[0].url).toContain('/api/stream/hls');
+  });
 });
+
+describe('Arabic search variants and strict matching', () => {
+  it('includes colon-stripped base title in search variants', () => {
+    const variants = buildMySeedSearchVariants('هيبتا: المحاضرة الاخيرة', 'movie', 1);
+    expect(variants).toContain('هيبتا');
+  });
+
+  it('matches single-word Arabic titles with actor credits while rejecting promos/sequels', () => {
+    expect(isStrictArabicWorkMatch('تيتو', 'فيلم تيتو بطولة احمد السقا كامل', 'movie', 1)).toBe(true);
+    expect(isStrictArabicWorkMatch('تيتو', 'اعلان فيلم تيتو', 'movie', 1)).toBe(false);
+    expect(isStrictArabicWorkMatch('الاختيار', 'مسلسل الاختيار 2 الحلقة 1', 'series', 1)).toBe(false);
+  });
+});
+

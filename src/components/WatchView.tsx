@@ -53,7 +53,8 @@ interface WatchViewProps {
     episodeNumber: number,
     episodeTitle: string,
     positionSeconds: number,
-    durationSeconds: number
+    durationSeconds: number,
+    isFinalEpisode?: boolean
   ) => Promise<void>;
   onSaveEpisodeSource: (
     mediaId: string,
@@ -101,10 +102,14 @@ export function WatchView({
   const triedSubUrlsRef = useRef<Set<string>>(new Set());
 
   const isArabicOrigin = Boolean(
-    (media.subtitleLanguage?.includes('عربي') && !media.subtitleLanguage?.includes('مترجم')) ||
+    media.originalLanguage === 'ar' ||
+      (media.subtitleLanguage?.includes('عربي') && !media.subtitleLanguage?.includes('مترجم')) ||
+      /Original\s*\(Arabic\)/i.test(media.subtitleLanguage || '') ||
       media.provider?.includes('المحتوى العربي') ||
-      (!media.imdbId &&
-        !media.tmdbId &&
+      media.provider?.includes('Arabic Content') ||
+      (((!media.imdbId && !media.tmdbId) ||
+        media.provider === 'manual' ||
+        media.provider === 'bulk_import') &&
         /[\u0600-\u06FF]/.test(media.originalTitle || media.title))
   );
 
@@ -113,18 +118,48 @@ export function WatchView({
     setActiveEpisodeNum(initialEpisodeNumber || 1);
   }, [media.id, initialSeasonNumber, initialEpisodeNumber]);
 
+  const effectiveSeasons = useMemo<SeasonData[]>(() => {
+    if (seasons.length > 0) return seasons;
+    if (isLoadingSeasons) return [];
+    return [
+      {
+        id: 'season_1',
+        seasonNumber: 1,
+        title: media.title,
+        year: media.year,
+        episodeCount: 1,
+        subtitleStatus: media.subtitleLanguage || 'مترجم للعربية',
+        episodes: [
+          {
+            number: 1,
+            title: media.title,
+            durationSeconds:
+              media.lastDurationSeconds ||
+              media.runtimeSeconds ||
+              (media.mediaType === 'movie' ? 7200 : 1440),
+            streamUrl: '',
+            embedUrl: '',
+            subtitleUrl: '',
+            sourceType: 'embed',
+            airDate: String(media.year || ''),
+          },
+        ],
+      },
+    ];
+  }, [seasons, isLoadingSeasons, media]);
+
   const flatPlaylist = useMemo(() => {
     const list: Array<{ season: SeasonData; episode: EpisodeItem }> = [];
-    for (const season of seasons) {
+    for (const season of effectiveSeasons) {
       for (const episode of season.episodes) {
         list.push({ season, episode });
       }
     }
     return list;
-  }, [seasons]);
+  }, [effectiveSeasons]);
 
   const currentSeason =
-    seasons.find((s) => s.seasonNumber === activeSeasonNum) || seasons[0];
+    effectiveSeasons.find((s) => s.seasonNumber === activeSeasonNum) || effectiveSeasons[0];
   const currentEpisode: EpisodeItem | undefined =
     currentSeason?.episodes.find((e) => e.number === activeEpisodeNum) ||
     currentSeason?.episodes[0];
@@ -652,7 +687,13 @@ export function WatchView({
   return (
     <div className="mx-auto max-w-6xl space-y-6">
       {/* Watch Page Top Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[color:var(--nyxo-border)] pb-4">
+      <div
+        aria-hidden={sessionStatus === 'expired'}
+        inert={sessionStatus === 'expired'}
+        className={`flex flex-wrap items-center justify-between gap-3 border-b border-[color:var(--nyxo-border)] pb-4 transition-opacity ${
+          sessionStatus === 'expired' ? 'pointer-events-none select-none opacity-35' : ''
+        }`}
+      >
         <div className="flex min-w-0 items-center gap-3">
           <button
             type="button"
@@ -777,13 +818,16 @@ export function WatchView({
             nextItem && handleSelectEpisode(nextItem.season.seasonNumber, nextItem.episode)
           }
           onProgress={(pos, dur) => {
+            const isFinalEp =
+              media.mediaType === 'movie' || (!nextItem && !media.hasMoreSeasons);
             onSaveProgress(
               media.id,
               currentSeason?.seasonNumber || 1,
               currentEpisode.number,
               currentEpisode.title,
               pos,
-              dur || currentEpisode.durationSeconds || 1440
+              dur || currentEpisode.durationSeconds || 1440,
+              isFinalEp
             );
           }}
         />
@@ -791,7 +835,13 @@ export function WatchView({
 
       {/* Compact Quick Episode Switcher for Series / Anime */}
       {media.mediaType !== 'movie' && seasons.length > 0 && currentSeason && (
-        <section className="space-y-3 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] p-4">
+        <section
+          aria-hidden={sessionStatus === 'expired'}
+          inert={sessionStatus === 'expired'}
+          className={`space-y-3 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] p-4 transition-opacity ${
+            sessionStatus === 'expired' ? 'pointer-events-none select-none opacity-35' : ''
+          }`}
+        >
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[color:var(--nyxo-border)] pb-3">
             <h2 className="text-xs font-bold text-[color:var(--nyxo-text)]">
               {t(lang, 'التنقل السريع', 'Quick Switch')} ({currentSeason.title})

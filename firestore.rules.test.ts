@@ -273,5 +273,12 @@ describe('Firestore security rules specification', () => {
     expect(rulesText).toMatch(/match \/pending_otps\/\{otpId\}[\s\S]*?allow get:\s*if isValidId\(otpId\) && isAdmin\(\)/);
     expect(rulesText).toMatch(/match \/activity_logs\/\{logId\}[\s\S]*?allow list:\s*if isAdmin\(\)/);
   });
+
+  it('validates watchlist status, order bounds, and timestamp integrity on LibraryMedia', () => {
+    expect(rulesText).toContain("data.watchStatus in ['unwatched', 'watching', 'completed']");
+    expect(rulesText).toContain('data.order is int && data.order >= 0 && data.order <= 1000000');
+    expect(rulesText).toContain("incoming().addedAt == existing().addedAt");
+    expect(rulesText).toContain("incoming().finishedAt == null");
+  });
 });
 

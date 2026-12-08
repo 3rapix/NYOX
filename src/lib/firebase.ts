@@ -35,8 +35,16 @@ import { apiFetch } from './apiClient';
 import type {
   DiscoveredMediaPayload,
   LibraryMedia,
+  MediaType,
   SeasonData,
+  WatchStatus,
 } from '../types/media';
+import {
+  computeAutoWatchStatus,
+  getEffectiveWatchStatus,
+  type FailedBulkLine,
+  type ParsedBulkLine,
+} from './watchlist';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -706,7 +714,8 @@ export async function fetchMediaSeasons(userId: string, mediaId: string): Promis
 
 export async function saveDiscoveredMediaToLibrary(
   userId: string,
-  discovered: DiscoveredMediaPayload
+  discovered: DiscoveredMediaPayload,
+  order = 1
 ): Promise<string> {
   const uniqueSuffix = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   const slug = sanitizeId(
@@ -724,6 +733,16 @@ export async function saveDiscoveredMediaToLibrary(
       .map((g) => String(g).trim().slice(0, 40))
       .filter(Boolean)
       .slice(0, 12);
+
+    const totalKnownDuration = discovered.seasons.reduce(
+      (sum, s) =>
+        sum +
+        s.episodes.reduce(
+          (epSum, ep) => epSum + (Number.isFinite(ep.durationSeconds) && ep.durationSeconds > 0 ? Math.round(ep.durationSeconds) : 0),
+          0
+        ),
+      0
+    );
 
     const mediaPayload = {
       id: slug,
@@ -752,6 +771,13 @@ export async function saveDiscoveredMediaToLibrary(
       lastWatchedEpisodeTitle: (firstEp?.title || '').slice(0, 240),
       lastPositionSeconds: 0,
       lastDurationSeconds: Math.max(0, Number.isFinite(Number(firstEp?.durationSeconds)) ? Number(firstEp?.durationSeconds) : 0),
+      watchStatus: 'unwatched' as WatchStatus,
+      order: Math.min(1000000, Math.max(0, Math.round(order))),
+      ...(totalKnownDuration > 0
+        ? { runtimeSeconds: Math.min(5000000, totalKnownDuration) }
+        : {}),
+      addedAt: serverTimestamp(),
+      finishedAt: null,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -798,6 +824,270 @@ export async function saveDiscoveredMediaToLibrary(
     return slug;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, mediaPath);
+  }
+}
+
+export async function addManualMediaToLibrary(
+  userId: string,
+  params: {
+    title: string;
+    year: number;
+    mediaType?: MediaType;
+    order: number;
+  }
+): Promise<string> {
+  const cleanTitle = params.title.trim().slice(0, 200) || 'بدون عنوان';
+  const cleanYear = Math.min(2100, Math.max(1880, Math.round(params.year || new Date().getFullYear())));
+  const mediaType: MediaType = params.mediaType || 'movie';
+  const uniqueSuffix = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const slug = sanitizeId(`manual_${mediaType}_${cleanTitle}_${cleanYear}_${uniqueSuffix}`);
+  const mediaPath = `users/${userId}/library/${slug}`;
+
+  try {
+    await setDoc(doc(db, 'users', userId, 'library', slug), {
+      id: slug,
+      ownerId: userId,
+      title: cleanTitle,
+      originalTitle: cleanTitle,
+      mediaType,
+      year: cleanYear,
+      totalEpisodes: 1,
+      totalSeasons: 1,
+      loadedSeasonsCount: 0,
+      subtitleLanguage: 'مترجم للعربية',
+      posterUrl: '',
+      backdropUrl: '',
+      logoUrl: '',
+      synopsis: '',
+      rating: '',
+      genres: [],
+      externalId: slug,
+      imdbId: '',
+      tmdbId: '',
+      provider: 'manual',
+      hasMoreSeasons: false,
+      lastWatchedSeason: 1,
+      lastWatchedEpisode: 1,
+      lastWatchedEpisodeTitle: cleanTitle.slice(0, 240),
+      lastPositionSeconds: 0,
+      lastDurationSeconds: 0,
+      watchStatus: 'unwatched' as WatchStatus,
+      order: Math.min(1000000, Math.max(0, Math.round(params.order))),
+      addedAt: serverTimestamp(),
+      finishedAt: null,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return slug;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, mediaPath);
+  }
+}
+
+export async function bulkImportWatchlistTitles(
+  userId: string,
+  entries: ParsedBulkLine[],
+  startOrder: number,
+  mediaType: MediaType = 'movie'
+): Promise<{ addedCount: number; failedLines: FailedBulkLine[] }> {
+  const batchSuffix = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+  const CHUNK_SIZE = 400;
+  let addedCount = 0;
+  const failedLines: FailedBulkLine[] = [];
+
+  for (let offset = 0; offset < entries.length; offset += CHUNK_SIZE) {
+    const chunk = entries.slice(offset, offset + CHUNK_SIZE);
+    const batch = writeBatch(db);
+
+    chunk.forEach((entry, idx) => {
+      const globalIndex = offset + idx;
+      const orderVal = Math.min(1000000, Math.max(0, Math.round(startOrder + globalIndex)));
+      const slug = sanitizeId(
+        `wl_${globalIndex + 1}_${entry.title}_${entry.year}_${batchSuffix}`
+      );
+      const ref = doc(db, 'users', userId, 'library', slug);
+      batch.set(ref, {
+        id: slug,
+        ownerId: userId,
+        title: entry.title.slice(0, 200),
+        originalTitle: entry.title.slice(0, 200),
+        mediaType,
+        year: Math.min(2100, Math.max(1880, Math.round(entry.year))),
+        totalEpisodes: 1,
+        totalSeasons: 1,
+        loadedSeasonsCount: 0,
+        subtitleLanguage: 'مترجم للعربية',
+        posterUrl: '',
+        backdropUrl: '',
+        logoUrl: '',
+        synopsis: '',
+        rating: '',
+        genres: [],
+        externalId: slug,
+        imdbId: '',
+        tmdbId: '',
+        provider: 'bulk_import',
+        hasMoreSeasons: false,
+        lastWatchedSeason: 1,
+        lastWatchedEpisode: 1,
+        lastWatchedEpisodeTitle: entry.title.slice(0, 240),
+        lastPositionSeconds: 0,
+        lastDurationSeconds: 0,
+        watchStatus: 'unwatched' as WatchStatus,
+        order: orderVal,
+        addedAt: serverTimestamp(),
+        finishedAt: null,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    });
+
+    try {
+      await batch.commit();
+      addedCount += chunk.length;
+    } catch {
+      for (const entry of chunk) {
+        failedLines.push({
+          lineNumber: entry.lineNumber,
+          rawLine: entry.rawLine,
+          reason: 'write_failed',
+        });
+      }
+    }
+  }
+
+  return { addedCount, failedLines };
+}
+
+export async function setLibraryWatchStatus(
+  userId: string,
+  mediaId: string,
+  watchStatus: WatchStatus
+): Promise<void> {
+  const path = `users/${userId}/library/${mediaId}`;
+  try {
+    await updateDoc(doc(db, 'users', userId, 'library', mediaId), {
+      watchStatus,
+      finishedAt: watchStatus === 'completed' ? serverTimestamp() : null,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function swapLibraryOrders(
+  userId: string,
+  first: { id: string; order: number },
+  second: { id: string; order: number }
+): Promise<void> {
+  const path = `users/${userId}/library/${first.id}`;
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'users', userId, 'library', first.id), {
+      order: Math.min(1000000, Math.max(0, Math.round(second.order))),
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'users', userId, 'library', second.id), {
+      order: Math.min(1000000, Math.max(0, Math.round(first.order))),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function enrichManualMediaInLibrary(
+  userId: string,
+  mediaId: string,
+  discovered: DiscoveredMediaPayload
+): Promise<void> {
+  const path = `users/${userId}/library/${mediaId}`;
+  try {
+    const batch = writeBatch(db);
+    const mediaRef = doc(db, 'users', userId, 'library', mediaId);
+    const firstSeason = discovered.seasons[0];
+    const firstEp = firstSeason?.episodes[0];
+    const cleanGenres = (discovered.genres || [])
+      .map((g) => String(g).trim().slice(0, 40))
+      .filter(Boolean)
+      .slice(0, 12);
+    const totalKnownDuration = discovered.seasons.reduce(
+      (sum, s) =>
+        sum +
+        s.episodes.reduce(
+          (epSum, ep) => epSum + (Number.isFinite(ep.durationSeconds) && ep.durationSeconds > 0 ? Math.round(ep.durationSeconds) : 0),
+          0
+        ),
+      0
+    );
+
+    batch.update(mediaRef, {
+      title: (discovered.title || 'بدون عنوان').slice(0, 200),
+      originalTitle: (discovered.originalTitle || discovered.title || 'Untitled').slice(0, 200),
+      mediaType: discovered.mediaType,
+      year: Math.min(2100, Math.max(1880, Math.round(discovered.year || 2020))),
+      totalEpisodes: Math.max(1, Math.min(10000, Math.round(discovered.totalEpisodes || 1))),
+      totalSeasons: Math.max(1, Math.min(200, Math.round(discovered.totalSeasons || 1))),
+      loadedSeasonsCount: Math.max(1, Math.min(200, discovered.seasons.length)),
+      subtitleLanguage: (discovered.subtitleLanguage || 'مترجم للعربية').slice(0, 80),
+      posterUrl: (discovered.posterUrl || '').slice(0, 1200),
+      backdropUrl: (discovered.backdropUrl || '').slice(0, 1200),
+      logoUrl: (discovered.logoUrl || '').slice(0, 1200),
+      synopsis: (discovered.synopsis || '').slice(0, 3000),
+      rating: (discovered.rating || 'HD').slice(0, 24),
+      genres: cleanGenres,
+      externalId: (discovered.externalId || mediaId).slice(0, 120),
+      imdbId: (discovered.imdbId || '').slice(0, 40),
+      tmdbId: (discovered.tmdbId || '').slice(0, 40),
+      provider: (discovered.provider || 'NYXO').slice(0, 60),
+      hasMoreSeasons: Boolean(discovered.hasMoreSeasons),
+      lastDurationSeconds: Math.max(0, Number.isFinite(Number(firstEp?.durationSeconds)) ? Number(firstEp?.durationSeconds) : 0),
+      ...(totalKnownDuration > 0
+        ? { runtimeSeconds: Math.min(5000000, totalKnownDuration) }
+        : {}),
+      updatedAt: serverTimestamp(),
+    });
+
+    for (const season of discovered.seasons) {
+      const seasonId = sanitizeId(`season_${season.seasonNumber}`);
+      const seasonRef = doc(db, 'users', userId, 'library', mediaId, 'seasons', seasonId);
+      const boundedEpisodes = season.episodes.slice(0, 500).map((ep) => ({
+        number: Math.round(ep.number),
+        title: String(ep.title || `الحلقة ${ep.number}`).slice(0, 200),
+        durationSeconds: Math.max(0, Math.round(ep.durationSeconds || 1440)),
+        streamUrl: String(ep.streamUrl || '').slice(0, 1200),
+        embedUrl: String(ep.embedUrl || '').slice(0, 1200),
+        subtitleUrl: String(ep.subtitleUrl || '').slice(0, 1200),
+        sourceType: ep.sourceType || 'embed',
+        airDate: String(ep.airDate || '').slice(0, 40),
+        thumbnail: String(ep.thumbnail || '').slice(0, 1200),
+        ...(typeof ep.streamSeason === 'number' ? { streamSeason: Math.round(ep.streamSeason) } : {}),
+        ...(typeof ep.streamEpisode === 'number' ? { streamEpisode: Math.round(ep.streamEpisode) } : {}),
+        ...(ep.imdbId ? { imdbId: String(ep.imdbId).slice(0, 40) } : {}),
+        ...(ep.tmdbId ? { tmdbId: String(ep.tmdbId).slice(0, 40) } : {}),
+        ...(typeof ep.isFiller === 'boolean' ? { isFiller: ep.isFiller } : {}),
+      }));
+      const clampedSeasonNumber = Math.min(200, Math.max(0, Math.round(season.seasonNumber || 1)));
+      batch.set(seasonRef, {
+        id: seasonId,
+        ownerId: userId,
+        mediaId,
+        seasonNumber: clampedSeasonNumber,
+        title: String(season.title || `الموسم ${clampedSeasonNumber}`).slice(0, 200),
+        year: Math.min(2100, Math.max(1880, Math.round(season.year || discovered.year || 2020))),
+        episodeCount: boundedEpisodes.length,
+        subtitleStatus: String(season.subtitleStatus || discovered.subtitleLanguage).slice(0, 80),
+        episodes: boundedEpisodes,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
@@ -992,24 +1282,42 @@ export async function updateEpisodeSourceInFirestore(
   const path = `users/${userId}/library/${mediaId}/seasons/${seasonId}`;
   try {
     const seasonRef = doc(db, 'users', userId, 'library', mediaId, 'seasons', seasonId);
+    const normalizedEpisodes = updatedEpisodes.slice(0, 500).map((ep) => ({
+      number: Math.round(ep.number),
+      title: String(ep.title || `الحلقة ${ep.number}`).slice(0, 200),
+      durationSeconds: Math.max(0, Math.round(ep.durationSeconds || 1440)),
+      streamUrl: String(ep.streamUrl || '').slice(0, 1200),
+      embedUrl: String(ep.embedUrl || '').slice(0, 1200),
+      subtitleUrl: String(ep.subtitleUrl || '').slice(0, 1200),
+      sourceType: ep.sourceType || 'embed',
+      airDate: String(ep.airDate || '').slice(0, 40),
+      thumbnail: String(ep.thumbnail || '').slice(0, 1200),
+      ...(typeof ep.streamSeason === 'number' ? { streamSeason: Math.round(ep.streamSeason) } : {}),
+      ...(typeof ep.streamEpisode === 'number' ? { streamEpisode: Math.round(ep.streamEpisode) } : {}),
+      ...(ep.imdbId ? { imdbId: String(ep.imdbId).slice(0, 40) } : {}),
+      ...(ep.tmdbId ? { tmdbId: String(ep.tmdbId).slice(0, 40) } : {}),
+      ...(typeof ep.isFiller === 'boolean' ? { isFiller: ep.isFiller } : {}),
+    }));
+    const existingSnap = await getDoc(seasonRef);
+    if (!existingSnap.exists()) {
+      const seasonNumber = Number(seasonId.replace(/\D+/g, '')) || 1;
+      await setDoc(seasonRef, {
+        id: seasonId,
+        ownerId: userId,
+        mediaId,
+        seasonNumber: Math.min(200, Math.max(0, seasonNumber)),
+        title: `الموسم ${seasonNumber}`,
+        episodeCount: Math.min(500, normalizedEpisodes.length),
+        subtitleStatus: 'مترجم للعربية',
+        episodes: normalizedEpisodes,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      return;
+    }
     await updateDoc(seasonRef, {
-      episodes: updatedEpisodes.slice(0, 500).map((ep) => ({
-        number: Math.round(ep.number),
-        title: String(ep.title || `الحلقة ${ep.number}`).slice(0, 200),
-        durationSeconds: Math.max(0, Math.round(ep.durationSeconds || 1440)),
-        streamUrl: String(ep.streamUrl || '').slice(0, 1200),
-        embedUrl: String(ep.embedUrl || '').slice(0, 1200),
-        subtitleUrl: String(ep.subtitleUrl || '').slice(0, 1200),
-        sourceType: ep.sourceType || 'embed',
-        airDate: String(ep.airDate || '').slice(0, 40),
-        thumbnail: String(ep.thumbnail || '').slice(0, 1200),
-        ...(typeof ep.streamSeason === 'number' ? { streamSeason: Math.round(ep.streamSeason) } : {}),
-        ...(typeof ep.streamEpisode === 'number' ? { streamEpisode: Math.round(ep.streamEpisode) } : {}),
-        ...(ep.imdbId ? { imdbId: String(ep.imdbId).slice(0, 40) } : {}),
-        ...(ep.tmdbId ? { tmdbId: String(ep.tmdbId).slice(0, 40) } : {}),
-        ...(typeof ep.isFiller === 'boolean' ? { isFiller: ep.isFiller } : {}),
-      })),
-      episodeCount: Math.min(500, updatedEpisodes.length),
+      episodes: normalizedEpisodes,
+      episodeCount: Math.min(500, normalizedEpisodes.length),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -1024,19 +1332,68 @@ export async function updateWatchProgress(
   episodeNumber: number,
   episodeTitle: string,
   positionSeconds: number,
-  durationSeconds: number
+  durationSeconds: number,
+  options?: {
+    currentItem?: LibraryMedia;
+    isFinalEpisode?: boolean;
+  }
 ): Promise<void> {
   const path = `users/${userId}/library/${mediaId}`;
   try {
-    const mediaRef = doc(db, 'users', userId, 'library', mediaId);
-    await updateDoc(mediaRef, {
+    const cleanPos = Math.max(
+      0,
+      Math.round(Number.isFinite(positionSeconds) ? positionSeconds : 0)
+    );
+    const cleanDur = Math.max(
+      0,
+      Math.round(Number.isFinite(durationSeconds) ? durationSeconds : 0)
+    );
+    const currentItem = options?.currentItem;
+    const currentStatus = currentItem ? getEffectiveWatchStatus(currentItem) : 'unwatched';
+    const nextStatus = currentItem
+      ? computeAutoWatchStatus({
+          currentStatus,
+          mediaType: currentItem.mediaType,
+          seasonNumber,
+          episodeNumber,
+          positionSeconds: cleanPos,
+          durationSeconds: cleanDur,
+          isFinalEpisode: Boolean(options?.isFinalEpisode),
+        })
+      : computeAutoWatchStatus({
+          currentStatus: 'watching',
+          mediaType: 'movie',
+          seasonNumber,
+          episodeNumber,
+          positionSeconds: cleanPos,
+          durationSeconds: cleanDur,
+          isFinalEpisode: Boolean(options?.isFinalEpisode),
+        });
+
+    const payload: Record<string, unknown> = {
       lastWatchedSeason: Math.min(200, Math.max(0, Math.round(seasonNumber))),
       lastWatchedEpisode: Math.min(10000, Math.max(0, Math.round(episodeNumber))),
       lastWatchedEpisodeTitle: (episodeTitle || '').slice(0, 240),
-      lastPositionSeconds: Math.max(0, Math.round(Number.isFinite(positionSeconds) ? positionSeconds : 0)),
-      lastDurationSeconds: Math.max(0, Math.round(Number.isFinite(durationSeconds) ? durationSeconds : 0)),
+      lastPositionSeconds: cleanPos,
+      lastDurationSeconds: cleanDur,
       updatedAt: serverTimestamp(),
-    });
+    };
+
+    if (!currentItem || nextStatus !== currentItem.watchStatus) {
+      payload.watchStatus = nextStatus;
+      if (nextStatus === 'completed' && currentStatus !== 'completed') {
+        payload.finishedAt = serverTimestamp();
+      } else if (nextStatus !== 'completed' && currentItem?.finishedAt) {
+        payload.finishedAt = null;
+      }
+    }
+
+    if (currentItem?.mediaType === 'movie' && cleanDur > 60 && !currentItem.runtimeSeconds) {
+      payload.runtimeSeconds = Math.min(5000000, cleanDur);
+    }
+
+    const mediaRef = doc(db, 'users', userId, 'library', mediaId);
+    await updateDoc(mediaRef, payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }

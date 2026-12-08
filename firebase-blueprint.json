@@ -102,6 +102,11 @@
         "lastWatchedEpisodeTitle": { "type": "string", "maxLength": 240 },
         "lastPositionSeconds": { "type": "number" },
         "lastDurationSeconds": { "type": "number" },
+        "watchStatus": { "type": "string", "enum": ["unwatched", "watching", "completed"] },
+        "order": { "type": "integer" },
+        "runtimeSeconds": { "type": "integer" },
+        "addedAt": { "type": "string", "format": "date-time" },
+        "finishedAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

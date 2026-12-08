@@ -2140,6 +2140,9 @@ function buildMySeedSearchVariants(title: string, mediaType: MediaType, seasonNu
     .trim();
   const withoutLeadingParticle = noHamza.replace(/^(?:ب|و)\s+(?=\d+)/, '').trim();
 
+  // Strip subtitle after colon/dash (e.g. "هيبتا: المحاضرة الاخيرة" -> "هيبتا")
+  const colonBase = noHamza.split(/[:\-–—]/)[0]?.trim() || '';
+
   // Base title with trailing part/season markers stripped (e.g. "اشغال شقة جدا" -> "اشغال شقة", "الكبير اوي 8" -> "الكبير اوي")
   const baseStripped = noHamza
     .replace(/\s+(?:جدا|الموسم\s*\S+|الجزء\s*\S+|[2-9]|1\d)$/g, '')
@@ -2153,6 +2156,7 @@ function buildMySeedSearchVariants(title: string, mediaType: MediaType, seasonNu
   }
   rawList.push(
     cleaned,
+    colonBase,
     trailingHaToTa,
     trailingTaToHa,
     joinedPrefixNums,
@@ -2303,6 +2307,13 @@ const ARABIC_NOISE_WORDS = new Set([
   '4k',
   'web',
   'dl',
+  'بطوله',
+  'الفنان',
+  'النجم',
+  'حصري',
+  'حصريا',
+  'نسخه',
+  'اصليه',
 ]);
 
 function stripArabicAlPrefix(token: string): string {
@@ -2408,8 +2419,8 @@ function isStrictArabicWorkMatch(
     if (seasonNumber >= 2 && cs === 'جدا') return false;
     return !queryCore.some((q) => stripArabicAlPrefix(q) === cs);
   });
-  if (queryCore.length === 1 && extraCandWords.length > 1) return false;
-  if (extraCandWords.length > Math.max(2, queryCore.length + 1)) return false;
+  if (queryCore.length === 1 && extraCandWords.length > 3) return false;
+  if (extraCandWords.length > Math.max(3, queryCore.length + 2)) return false;
 
   // Sequel / season alignment check
   const queryPart = extractExplicitArabicPartNumber(queryTitle);
@@ -2425,6 +2436,8 @@ function isStrictArabicWorkMatch(
 
   return true;
 }
+
+export { buildMySeedSearchVariants, isStrictArabicWorkMatch };
 
 function decodeBase64UrlToBuffer(s: string): Buffer {
   const b64 = s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4);
@@ -2771,12 +2784,25 @@ async function lookupMySeedArabicCatalog(params: {
     for (const { mode, html } of searches) {
       if (!html) continue;
       for (const m of html.matchAll(
-        /<a[^>]+href="(https:\/\/[^"]+?\/[^"]+)"[^>]*title="([^"]+)"/gi
+        /<a\b([^>]+?)>/gi
       )) {
-        const rawUrl = m[1].trim();
-        if (!/myseed|arabseed/i.test(rawUrl)) continue;
-        const cardTitle = decodeHtmlEntities(m[2] || '').trim();
-        if (!rawUrl || !cardTitle || /\/category\/|\/tag\//i.test(rawUrl)) continue;
+        const attrs = m[1] || '';
+        const hrefMatch = attrs.match(/\bhref=(["'])(.*?)\1/i)?.[2]?.trim() || '';
+        const titleAttrMatch = attrs.match(/\btitle=(["'])(.*?)\1/i)?.[2]?.trim() || '';
+        if (!hrefMatch || !titleAttrMatch) continue;
+        let rawUrl = '';
+        try {
+          const parsedUrl = new URL(hrefMatch, origin);
+          const originHost = new URL(origin).hostname;
+          if (!/myseed|arabseed|asd\./i.test(parsedUrl.hostname) && parsedUrl.hostname !== originHost) {
+            continue;
+          }
+          rawUrl = parsedUrl.toString();
+        } catch {
+          continue;
+        }
+        const cardTitle = decodeHtmlEntities(titleAttrMatch).trim();
+        if (!rawUrl || !cardTitle || /\/category\/|\/tag\/|\/find\/|\/page\//i.test(rawUrl)) continue;
         if (isExcludedCandidate(excludeSet, cardTitle, rawUrl)) continue;
         if (/بودكاست|معكم|برنامج|اغنية/.test(cardTitle)) continue;
 
@@ -2825,11 +2851,24 @@ async function lookupMySeedArabicCatalog(params: {
       );
       if (!html) continue;
       for (const m of html.matchAll(
-        /<a[^>]+href="(https:\/\/[^"]+?\/[^"]+)"[^>]*title="([^"]+)"/gi
+        /<a\b([^>]+?)>/gi
       )) {
-        const rawUrl = m[1].trim();
-        if (!/myseed|arabseed/i.test(rawUrl)) continue;
-        const cardTitle = decodeHtmlEntities(m[2] || '').trim();
+        const attrs = m[1] || '';
+        const hrefMatch = attrs.match(/\bhref=(["'])(.*?)\1/i)?.[2]?.trim() || '';
+        const titleAttrMatch = attrs.match(/\btitle=(["'])(.*?)\1/i)?.[2]?.trim() || '';
+        if (!hrefMatch || !titleAttrMatch) continue;
+        let rawUrl = '';
+        try {
+          const parsedUrl = new URL(hrefMatch, origin);
+          const originHost = new URL(origin).hostname;
+          if (!/myseed|arabseed|asd\./i.test(parsedUrl.hostname) && parsedUrl.hostname !== originHost) {
+            continue;
+          }
+          rawUrl = parsedUrl.toString();
+        } catch {
+          continue;
+        }
+        const cardTitle = decodeHtmlEntities(titleAttrMatch).trim();
         if (!cardTitle || /بودكاست|معكم|برنامج|اغنية/.test(cardTitle)) continue;
         const strippedTitle = cardTitle
           .replace(/^(?:مسلسل|فيلم|فلم)\s+/i, '')
@@ -2839,7 +2878,7 @@ async function lookupMySeedArabicCatalog(params: {
         const overlap = computeArabicTitleOverlap(cleanPrimary, strippedTitle);
         if (overlap.ratio < 0.75) continue;
         const epHtml = await fetchTextWithRetry(rawUrl, headers, 4500);
-        const selaryMatch = epHtml?.match(/href="(https:\/\/[^"]+?\/selary\/[^"]+)"/i)?.[1];
+        const selaryMatch = epHtml?.match(/href="(https?:\/\/[^"]+?\/selary\/[^"]+)"/i)?.[1];
         bestHit = {
           url: selaryMatch || rawUrl,
           title: strippedTitle,
@@ -2977,6 +3016,40 @@ async function resolveMySeedTargetEpisodeUrl(
   headers: Record<string, string>,
   origin = 'https://m.myseed.tv'
 ): Promise<string | null> {
+  const originHost = (() => {
+    try {
+      return new URL(origin).hostname;
+    } catch {
+      return 'm.myseed.tv';
+    }
+  })();
+  const extractMatchingAnchorCards = (htmlText: string): Array<{ title: string; url: string }> => {
+    const out: Array<{ title: string; url: string }> = [];
+    const seen = new Set<string>();
+    for (const m of htmlText.matchAll(/<a\b([^>]+?)>/gi)) {
+      const attrs = m[1] || '';
+      const rawHref = attrs.match(/\bhref=(["'])(.*?)\1/i)?.[2]?.trim() || '';
+      const rawTitle = attrs.match(/\btitle=(["'])(.*?)\1/i)?.[2]?.trim() || '';
+      if (!rawHref || !rawTitle) continue;
+      let absUrl = '';
+      try {
+        const parsed = new URL(rawHref, origin);
+        if (!/myseed|arabseed|asd\./i.test(parsed.hostname) && parsed.hostname !== originHost) {
+          continue;
+        }
+        absUrl = parsed.toString();
+      } catch {
+        continue;
+      }
+      if (!absUrl || seen.has(absUrl) || /\/category\/|\/tag\/|\/find\/|\/page\//i.test(absUrl)) {
+        continue;
+      }
+      seen.add(absUrl);
+      out.push({ title: decodeHtmlEntities(rawTitle).trim(), url: absUrl });
+    }
+    return out;
+  };
+
   // 1. Direct /selary/ resolution for Arabic series/cartoons (supports multi-season switchers + any episode 1..100+)
   if (mediaType !== 'movie') {
     for (const q of searchVariants.slice(0, 5)) {
@@ -2988,17 +3061,13 @@ async function resolveMySeedTargetEpisodeUrl(
       if (!html) continue;
 
       const selaryCards: Array<{ title: string; url: string }> = [];
-      for (const m of html.matchAll(
-        /<a[^>]+href="(https:\/\/[^"]+?\/[^"]+)"[^>]*title="([^"]+)"/gi
-      )) {
-        const url = m[1].trim();
-        if (!/myseed|arabseed/i.test(url)) continue;
-        const cardTitle = decodeHtmlEntities(m[2] || '').trim();
-        if (!url || !cardTitle || /\/category\/|\/tag\//i.test(url)) continue;
-        if (isStrictArabicWorkMatch(matchTitle, cardTitle, mediaType, 1) ||
-            isStrictArabicWorkMatch(matchTitle, cardTitle, mediaType, seasonNumber) ||
-            computeArabicTitleOverlap(matchTitle, cardTitle.replace(/^مسلسل\s+/i, '')).ratio >= 0.85) {
-          selaryCards.push({ title: cardTitle, url });
+      for (const card of extractMatchingAnchorCards(html)) {
+        if (
+          isStrictArabicWorkMatch(matchTitle, card.title, mediaType, 1) ||
+          isStrictArabicWorkMatch(matchTitle, card.title, mediaType, seasonNumber) ||
+          computeArabicTitleOverlap(matchTitle, card.title.replace(/^مسلسل\s+/i, '')).ratio >= 0.85
+        ) {
+          selaryCards.push(card);
         }
       }
 
@@ -3061,18 +3130,7 @@ async function resolveMySeedTargetEpisodeUrl(
       const searchHtml = await fetchTextWithRetry(searchUrl, headers, 5000);
       if (!searchHtml) continue;
 
-      const cards: Array<{ title: string; url: string }> = [];
-      const seen = new Set<string>();
-      for (const m of searchHtml.matchAll(
-        /<a[^>]+href="(https:\/\/[^"]+?\/[^"]+)"[^>]*title="([^"]+)"/gi
-      )) {
-        const url = m[1].trim();
-        const cardTitle = decodeHtmlEntities(m[2] || '').trim();
-        if (!/myseed|arabseed/i.test(url)) continue;
-        if (!url || !cardTitle || seen.has(url) || /\/category\/|\/tag\//i.test(url)) continue;
-        seen.add(url);
-        cards.push({ title: cardTitle, url });
-      }
+      const cards = extractMatchingAnchorCards(searchHtml);
 
       const strictCards = cards.filter((c) =>
         isStrictArabicWorkMatch(matchTitle, c.title, mediaType, seasonNumber)
@@ -3092,15 +3150,29 @@ async function resolveMySeedTargetEpisodeUrl(
       const epHtml = await fetchTextWithRetry(strictCards[0].url, headers, 5500);
       if (!epHtml) continue;
 
-      const parentSelary = epHtml.match(/href="(https:\/\/[^"]+?\/selary\/[^"]+)"/i)?.[1];
-      if (parentSelary && /myseed|arabseed/i.test(parentSelary)) {
-        const selData = await fetchMySeedFullSeasonEpisodes(parentSelary, headers);
-        const epHit = selData.episodes.find((e) => e.episodeNumber === episodeNumber);
-        if (epHit) return epHit.url;
+      const parentSelary = epHtml.match(/href="(https?:\/\/[^"]+?\/selary\/[^"]+)"/i)?.[1];
+      if (parentSelary) {
+        try {
+          const pHost = new URL(parentSelary, origin).hostname;
+          if (/myseed|arabseed|asd\./i.test(pHost) || pHost === originHost) {
+            const selData = await fetchMySeedFullSeasonEpisodes(parentSelary, headers);
+            const epHit = selData.episodes.find((e) => e.episodeNumber === episodeNumber);
+            if (epHit) return epHit.url;
+          }
+        } catch {
+          // ignore invalid parent selary url
+        }
       }
 
-      const epLinks = Array.from(epHtml.matchAll(/href="(https:\/\/[^"]+?\/[^"]+)"/gi))
-        .filter((m) => /myseed|arabseed/i.test(m[1]))
+      const epLinks = Array.from(epHtml.matchAll(/href="(https?:\/\/[^"]+?\/[^"]+)"/gi))
+        .filter((m) => {
+          try {
+            const h = new URL(m[1]).hostname;
+            return /myseed|arabseed|asd\./i.test(h) || h === originHost;
+          } catch {
+            return false;
+          }
+        })
         .map((m) => {
           try {
             return decodeURI(m[1]);
@@ -3256,18 +3328,26 @@ async function fetchMySeedArabicDirectStreams(params: {
   const searchVariants = buildMySeedSearchVariants(cleanTitle, mediaType, seasonNumber);
   let targetPageUrl: string | null = null;
   try {
-    // Quick reachability check so upstream timeout/5xx is distinguished from missing catalog match
+    // Quick reachability check so upstream timeout/block/5xx is distinguished from missing catalog match
     const probeHome = await fetch(`${origin}/`, {
       signal: AbortSignal.timeout(4500),
       headers: baseHeaders,
     }).catch(() => null);
-    if (!probeHome || (!probeHome.ok && probeHome.status >= 500)) {
+    if (!probeHome || !probeHome.ok) {
       if (tracker) {
         tracker.hadUpstreamError = true;
         tracker.primaryArabicFailed = true;
       }
-    } else if (tracker) {
-      tracker.respondedCount++;
+    } else {
+      const probeHtml = await probeHome.text().catch(() => '');
+      if (/cf-browser-verification|just a moment|attention required.*cloudflare/i.test(probeHtml)) {
+        if (tracker) {
+          tracker.hadUpstreamError = true;
+          tracker.primaryArabicFailed = true;
+        }
+      } else if (tracker) {
+        tracker.respondedCount++;
+      }
     }
 
     targetPageUrl = await resolveMySeedTargetEpisodeUrl(
@@ -3298,7 +3378,7 @@ async function fetchMySeedArabicDirectStreams(params: {
       headers: { 'User-Agent': UA, Referer: targetPageUrl },
     });
     if (!watchRes.ok) {
-      if (tracker && watchRes.status >= 500) {
+      if (tracker && (watchRes.status >= 500 || watchRes.status === 403 || watchRes.status === 429)) {
         tracker.hadUpstreamError = true;
         tracker.primaryArabicFailed = true;
       }
@@ -3389,7 +3469,7 @@ async function fetchMySeedArabicDirectStreams(params: {
   const probeTasks: Array<Promise<void>> = [];
 
   for (const entry of serverEntries) {
-    if (entry.sIdx === '0' && entry.url && /\/vids\.php\?/i.test(entry.url)) {
+    if (entry.url && /\/vids\.php\?/i.test(entry.url)) {
       probeTasks.push(
         (async () => {
           try {
@@ -3652,16 +3732,30 @@ async function findArabicDailymotionHlsSources(params: {
   const minSeconds = isMovie ? 40 * 60 : 5 * 60;
 
   const normalizedVariant = stripArabicDiacriticsAndHamzaKeepTa(cleanTitle);
+  const colonBase = normalizedVariant.split(/[:\-–—]/)[0]?.trim() || '';
   const queries = isMovie
-    ? Array.from(new Set([`فيلم ${cleanTitle} كامل`, `فيلم ${normalizedVariant}`, cleanTitle]))
+    ? Array.from(
+        new Set(
+          [
+            `فيلم ${cleanTitle} كامل`,
+            `فيلم ${normalizedVariant}`,
+            colonBase && colonBase !== normalizedVariant ? `فيلم ${colonBase} كامل` : '',
+            colonBase && colonBase !== normalizedVariant ? colonBase : '',
+            cleanTitle,
+          ].filter(Boolean)
+        )
+      )
     : Array.from(
-        new Set([
-          seasonNumber > 1
-            ? `مسلسل ${cleanTitle} الجزء ${seasonNumber} الحلقة ${episodeNumber}`
-            : `مسلسل ${cleanTitle} الحلقة ${episodeNumber}`,
-          `${normalizedVariant} الحلقة ${episodeNumber}`,
-          `${cleanTitle} الحلقة ${episodeNumber}`,
-        ])
+        new Set(
+          [
+            seasonNumber > 1
+              ? `مسلسل ${cleanTitle} الجزء ${seasonNumber} الحلقة ${episodeNumber}`
+              : `مسلسل ${cleanTitle} الحلقة ${episodeNumber}`,
+            `${normalizedVariant} الحلقة ${episodeNumber}`,
+            `${cleanTitle} الحلقة ${episodeNumber}`,
+            `${normalizedVariant} ${episodeNumber}`,
+          ].filter(Boolean)
+        )
       );
 
   const scored: Array<{ id: string; title: string; owner: string; score: number }> = [];
@@ -3716,7 +3810,7 @@ async function findArabicDailymotionHlsSources(params: {
         if (dur >= 25 * 60 && dur <= 85 * 60 && !isMovie) score += 5;
         scored.push({ id: vid, title: vidTitle, owner, score });
       }
-      if (scored.length > 0) break;
+      if (scored.length >= 4) break;
     } catch {
       if (tracker) tracker.hadUpstreamError = true;
     }
@@ -3726,7 +3820,7 @@ async function findArabicDailymotionHlsSources(params: {
   scored.sort((a, b) => b.score - a.score);
 
   const verified = await Promise.all(
-    scored.slice(0, 2).map(async (item, idx) => {
+    scored.slice(0, 4).map(async (item, idx) => {
       const t0 = Date.now();
       const resolved = await resolveDailymotionHlsUrl(item.id);
       if (!resolved) return null;
@@ -3744,7 +3838,7 @@ async function findArabicDailymotionHlsSources(params: {
     })
   );
 
-  return verified.filter((x): x is NonNullable<typeof x> => Boolean(x));
+  return verified.filter((x): x is NonNullable<typeof x> => Boolean(x)).slice(0, 2);
 }
 
 async function lookupArabicDailymotionCatalogFallback(params: {
@@ -7227,6 +7321,116 @@ export async function findWatchSourcesForEpisode(params: FindWatchSourcesParams)
   return result.sources;
 }
 
+async function searchArabicUpstreamSources(params: {
+  title: string;
+  mediaType: MediaType;
+  seasonNumber: number;
+  episodeNumber: number;
+  subtitleLanguage: string;
+  imdbId: string;
+  tmdbId: string;
+}): Promise<{ sources: WebSourceLink[]; upstreamFailed: boolean }> {
+  const { title, mediaType, seasonNumber, episodeNumber, subtitleLanguage } = params;
+  let { imdbId, tmdbId } = params;
+  const tracker: UpstreamProbeTracker = { respondedCount: 0, hadUpstreamError: false };
+  const [mySeedRes, dmRes, archiveRes] = await Promise.allSettled([
+    fetchMySeedArabicDirectStreams({
+      title,
+      mediaType,
+      seasonNumber,
+      episodeNumber,
+      subtitleLabel: subtitleLanguage,
+      tracker,
+    }),
+    findArabicDailymotionHlsSources({
+      title,
+      mediaType,
+      seasonNumber,
+      episodeNumber,
+      tracker,
+    }),
+    findArabicArchiveOrgStreams({
+      title,
+      mediaType,
+      episodeNumber,
+      subtitleLabel: subtitleLanguage,
+      tracker,
+    }),
+  ]);
+
+  const mySeedStreams = mySeedRes.status === 'fulfilled' ? mySeedRes.value : [];
+  const dailymotionStreams = dmRes.status === 'fulfilled' ? dmRes.value : [];
+  const archiveStreams = archiveRes.status === 'fulfilled' ? archiveRes.value : [];
+  if (
+    mySeedRes.status === 'rejected' ||
+    dmRes.status === 'rejected' ||
+    archiveRes.status === 'rejected'
+  ) {
+    tracker.hadUpstreamError = true;
+  }
+
+  const arabicCombined = mergeVerifiedDirectStreams([
+    ...mySeedStreams,
+    ...dailymotionStreams,
+    ...archiveStreams,
+  ]);
+  if (arabicCombined.length > 0) {
+    return { sources: arabicCombined, upstreamFailed: false };
+  }
+
+  // If primary Arabic CDNs miss, resolve TMDB ID dynamically if absent and check VidZee / VidNest Arabic-lang streams
+  if (!tmdbId && !imdbId && title.trim()) {
+    const tmdbAr = await lookupTmdbSearchFallback({
+      query: title,
+      preferType: mediaType,
+      typeExplicit: true,
+      allowArabicQuery: true,
+    }).catch(() => null);
+    if (tmdbAr) {
+      if (tmdbAr.tmdbId) tmdbId = tmdbAr.tmdbId;
+      if (tmdbAr.imdbId) imdbId = tmdbAr.imdbId;
+    }
+  }
+
+  const fallbackId = tmdbId || imdbId;
+  if (fallbackId) {
+    const [vzRes, vnRes] = await Promise.allSettled([
+      fetchVidZeeDirectHlsStreams({
+        id: fallbackId,
+        mediaType,
+        seasonNumber,
+        episodeNumber,
+        subtitleLabel: subtitleLanguage,
+        expectedOrigLang: 'ar',
+      }),
+      tmdbId
+        ? fetchVidNestDirectHlsStreams({
+            tmdbId,
+            mediaType,
+            seasonNumber,
+            episodeNumber,
+            subtitleLabel: subtitleLanguage,
+            expectedOrigLang: 'ar',
+          })
+        : Promise.resolve([]),
+    ]);
+    const vzArabic = vzRes.status === 'fulfilled' ? vzRes.value : [];
+    const vnArabic = vnRes.status === 'fulfilled' ? vnRes.value : [];
+    if (vzRes.status === 'rejected' || vnRes.status === 'rejected') {
+      tracker.hadUpstreamError = true;
+    }
+    const fallbackCombined = mergeVerifiedDirectStreams([...vzArabic, ...vnArabic]);
+    if (fallbackCombined.length > 0) {
+      return { sources: fallbackCombined, upstreamFailed: false };
+    }
+  }
+
+  const upstreamFailed = Boolean(
+    tracker.primaryArabicFailed || (tracker.hadUpstreamError && tracker.respondedCount === 0)
+  );
+  return { sources: [], upstreamFailed };
+}
+
 async function _findWatchSourcesForEpisodeWithMeta(
   params: FindWatchSourcesParams
 ): Promise<{ sources: WebSourceLink[]; upstreamFailed: boolean }> {
@@ -7253,10 +7457,16 @@ async function _findWatchSourcesForEpisodeWithMeta(
     resolvedAnilistId = parseInt(externalId.replace(/^anilist_/i, ''), 10);
   }
 
+  const hasArabicTitle = hasArabicScript(title);
+  const explicitArabicSub =
+    (subtitleLanguage.includes('عربي') && !subtitleLanguage.includes('مترجم')) ||
+    /Original\s*\(Arabic\)/i.test(subtitleLanguage);
+  const normalizedExplicitOrigLang = String(params.originalLanguage || '').trim().toLowerCase();
   const isArabic =
-    isArabicOrigin ??
-    ((subtitleLanguage.includes('عربي') && !subtitleLanguage.includes('مترجم')) ||
-      (!imdbId && !tmdbId && !resolvedAnilistId && hasArabicScript(title)));
+    isArabicOrigin === true ||
+    explicitArabicSub ||
+    normalizedExplicitOrigLang === 'ar' ||
+    (!imdbId && !tmdbId && !resolvedAnilistId && hasArabicTitle);
 
   // Legacy card fallback: resolve IMDb/TMDB dynamically when old library items lack IDs
   if (!isArabic && !imdbId && !tmdbId && title.trim()) {
@@ -7304,96 +7514,32 @@ async function _findWatchSourcesForEpisodeWithMeta(
         imdbId,
       });
 
-  if (isArabic) {
-    const tracker: UpstreamProbeTracker = { respondedCount: 0, hadUpstreamError: false };
-    const [mySeedRes, dmRes, archiveRes] = await Promise.allSettled([
-      fetchMySeedArabicDirectStreams({
-        title,
-        mediaType,
-        seasonNumber,
-        episodeNumber,
-        subtitleLabel: subtitleLanguage,
-        tracker,
-      }),
-      findArabicDailymotionHlsSources({
-        title,
-        mediaType,
-        seasonNumber,
-        episodeNumber,
-        tracker,
-      }),
-      findArabicArchiveOrgStreams({
-        title,
-        mediaType,
-        episodeNumber,
-        subtitleLabel: subtitleLanguage,
-        tracker,
-      }),
-    ]);
-
-    const mySeedStreams = mySeedRes.status === 'fulfilled' ? mySeedRes.value : [];
-    const dailymotionStreams = dmRes.status === 'fulfilled' ? dmRes.value : [];
-    const archiveStreams = archiveRes.status === 'fulfilled' ? archiveRes.value : [];
-    if (
-      mySeedRes.status === 'rejected' ||
-      dmRes.status === 'rejected' ||
-      archiveRes.status === 'rejected'
-    ) {
-      tracker.hadUpstreamError = true;
-    }
-
-    const arabicCombined = mergeVerifiedDirectStreams([
-      ...mySeedStreams,
-      ...dailymotionStreams,
-      ...archiveStreams,
-    ]);
-    if (arabicCombined.length > 0) {
-      return { sources: arabicCombined, upstreamFailed: false };
-    }
-
-    // Only try VidZee / VidNest TMDB direct stream for Arabic movies if Arabic CDNs returned nothing AND work has a verified TMDB ID
-    const fallbackId = tmdbId || imdbId;
-    if (fallbackId && mediaType === 'movie') {
-      const [vzRes, vnRes] = await Promise.allSettled([
-        fetchVidZeeDirectHlsStreams({
-          id: fallbackId,
-          mediaType,
-          seasonNumber,
-          episodeNumber,
-          subtitleLabel: subtitleLanguage,
-          expectedOrigLang: 'ar',
-        }),
-        tmdbId
-          ? fetchVidNestDirectHlsStreams({
-              tmdbId,
-              mediaType,
-              seasonNumber,
-              episodeNumber,
-              subtitleLabel: subtitleLanguage,
-              expectedOrigLang: 'ar',
-            })
-          : Promise.resolve([]),
-      ]);
-      const vzArabic = vzRes.status === 'fulfilled' ? vzRes.value : [];
-      const vnArabic = vnRes.status === 'fulfilled' ? vnRes.value : [];
-      if (vzRes.status === 'rejected' || vnRes.status === 'rejected') {
-        tracker.hadUpstreamError = true;
-      }
-      const fallbackCombined = mergeVerifiedDirectStreams([...vzArabic, ...vnArabic]);
-      if (fallbackCombined.length > 0) {
-        return { sources: fallbackCombined, upstreamFailed: false };
-      }
-    }
-
-    const upstreamFailed = Boolean(
-      tracker.primaryArabicFailed || (tracker.hadUpstreamError && tracker.respondedCount === 0)
-    );
-    return { sources: [], upstreamFailed };
+  if (isArabic || expectedOrigLang === 'ar') {
+    return searchArabicUpstreamSources({
+      title,
+      mediaType,
+      seasonNumber,
+      episodeNumber,
+      subtitleLanguage,
+      imdbId,
+      tmdbId,
+    });
   }
 
   // Foreign movies, TV series, anime, cartoon: 100% direct verified HLS/MP4 (ZERO sandbox-blocked iframes)
   const primaryId = tmdbId || imdbId;
   if (!primaryId && !resolvedAnilistId) {
+    if (hasArabicTitle && title.trim()) {
+      return searchArabicUpstreamSources({
+        title,
+        mediaType,
+        seasonNumber,
+        episodeNumber,
+        subtitleLanguage,
+        imdbId,
+        tmdbId,
+      });
+    }
     return { sources: [], upstreamFailed: false };
   }
 
@@ -7466,6 +7612,21 @@ async function _findWatchSourcesForEpisodeWithMeta(
     const vzImdb = vzImdbRes.status === 'fulfilled' ? vzImdbRes.value : [];
     const twoEmbedImdb = twoEmbedImdbRes.status === 'fulfilled' ? twoEmbedImdbRes.value : [];
     directStreams = mergeVerifiedDirectStreams([...vzImdb, ...twoEmbedImdb]);
+  }
+
+  if (directStreams.length === 0 && hasArabicTitle && title.trim()) {
+    const arabicFallback = await searchArabicUpstreamSources({
+      title,
+      mediaType,
+      seasonNumber,
+      episodeNumber,
+      subtitleLanguage,
+      imdbId,
+      tmdbId,
+    });
+    if (arabicFallback.sources.length > 0 || arabicFallback.upstreamFailed) {
+      return arabicFallback;
+    }
   }
 
   return {

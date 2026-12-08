@@ -1076,7 +1076,7 @@ export function NyxoPlayer({
     sessionStatus,
   ]);
 
-  // Focus trap inside session-expired modal while open
+  // Focus trap + focus containment inside session-expired modal while open
   useEffect(() => {
     if (sessionStatus !== 'expired') return;
     const prevFocused = document.activeElement as HTMLElement | null;
@@ -1090,6 +1090,11 @@ export function NyxoPlayer({
     const rafId = window.requestAnimationFrame(focusModal);
 
     const onTrapKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       if (e.key !== 'Tab') return;
       const modalEl = expiredModalRef.current;
       if (!modalEl) return;
@@ -1120,15 +1125,36 @@ export function NyxoPlayer({
       }
     };
 
+    const onTrapFocusIn = (e: FocusEvent) => {
+      const modalEl = expiredModalRef.current;
+      if (!modalEl) return;
+      const target = e.target as Node | null;
+      if (target && !modalEl.contains(target)) {
+        e.stopPropagation();
+        focusModal();
+      }
+    };
+
     document.addEventListener('keydown', onTrapKeyDown, true);
+    document.addEventListener('focusin', onTrapFocusIn, true);
     return () => {
       window.cancelAnimationFrame(rafId);
       document.removeEventListener('keydown', onTrapKeyDown, true);
-      if (prevFocused && typeof prevFocused.focus === 'function') {
+      document.removeEventListener('focusin', onTrapFocusIn, true);
+      if (prevFocused && prevFocused.isConnected && typeof prevFocused.focus === 'function') {
         prevFocused.focus();
       }
     };
   }, [sessionStatus]);
+
+  useEffect(() => {
+    if (sessionStatus === 'expired' && !isReauthenticatingSession) {
+      const rafId = window.requestAnimationFrame(() => {
+        reauthButtonRef.current?.focus();
+      });
+      return () => window.cancelAnimationFrame(rafId);
+    }
+  }, [sessionStatus, isReauthenticatingSession]);
 
   // Fetch & decode verified automatic subtitles
   useEffect(() => {
@@ -1683,8 +1709,8 @@ export function NyxoPlayer({
           }`}
         >
           <div
-            aria-hidden={sessionStatus === 'expired'}
-            inert={sessionStatus === 'expired'}
+            aria-hidden={sessionStatus === 'expired' || showPrePlaySubPrompt}
+            inert={sessionStatus === 'expired' || showPrePlaySubPrompt}
             className={`h-full w-full ${
               sessionStatus === 'expired' ? 'pointer-events-none select-none opacity-35' : ''
             }`}
@@ -1841,14 +1867,14 @@ export function NyxoPlayer({
             />
           ) : (
             <div className="flex h-full w-full flex-col items-center justify-center gap-4 bg-black p-6 text-center">
-              {isSearchingSources ? (
+              {sessionStatus === 'expired' ? null : isSearchingSources ? (
                 <>
                   <Loader2 className="h-9 w-9 animate-spin text-white" />
                   <p className="text-sm font-semibold text-zinc-200">
                     {t(lang, 'جاري جلب وفحص أفضل بث متاح...', 'Fetching and verifying best stream...')}
                   </p>
                 </>
-              ) : sessionStatus === 'expired' ? null : (
+              ) : (
                 <>
                   <div className="flex h-14 w-14 items-center justify-center rounded-full border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] text-[color:var(--nyxo-accent)]">
                     <Play className="h-6 w-6 fill-current" />
@@ -1938,13 +1964,25 @@ export function NyxoPlayer({
 
           {/* Pre-Playback Arabic Subtitle Confirmation Prompt */}
           {showPrePlaySubPrompt && sessionStatus !== 'expired' && (
-            <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
-              <div className="w-full max-w-md space-y-4 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-6 text-center shadow-2xl">
-                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)] text-[color:var(--nyxo-accent)]">
-                  <Subtitles className="h-6 w-6" />
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="preplay-sub-prompt-title"
+              className={`${
+                isNativeFullscreen
+                  ? 'absolute inset-0 z-30'
+                  : 'fixed inset-0 z-50 sm:absolute sm:inset-0 sm:z-30'
+              } flex items-center justify-center overflow-y-auto overscroll-contain bg-black/80 p-3 backdrop-blur-sm sm:p-4`}
+            >
+              <div className="my-auto max-h-[calc(100dvh-1.5rem)] w-full max-w-md space-y-3 overflow-y-auto rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-4 text-center shadow-2xl sm:max-h-full sm:space-y-4 sm:p-6">
+                <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-full border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)] text-[color:var(--nyxo-accent)] sm:h-12 sm:w-12">
+                  <Subtitles className="h-5 w-5 sm:h-6 sm:w-6" />
                 </div>
                 <div className="space-y-1.5">
-                  <h3 className="text-base font-bold text-[color:var(--nyxo-text)]">
+                  <h3
+                    id="preplay-sub-prompt-title"
+                    className="text-sm font-bold text-[color:var(--nyxo-text)] sm:text-base"
+                  >
                     {t(lang, 'هل تريد تشغيل الترجمة العربية؟', 'Enable subtitles automatically?')}
                   </h3>
                   <p className="text-xs leading-relaxed text-[color:var(--nyxo-text-muted)]">
@@ -1959,7 +1997,7 @@ export function NyxoPlayer({
                   <button
                     type="button"
                     onClick={() => handleAnswerSubtitlePrompt(true)}
-                    className="inline-flex min-h-[40px] items-center justify-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-5 py-2.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)]"
+                    className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-5 py-2.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] sm:w-auto"
                   >
                     <Check className="h-4 w-4" />
                     <span>{t(lang, 'نعم، شغّل الترجمة تلقائياً', 'Yes, enable auto subtitles')}</span>
@@ -1967,7 +2005,7 @@ export function NyxoPlayer({
                   <button
                     type="button"
                     onClick={() => handleAnswerSubtitlePrompt(false)}
-                    className="inline-flex min-h-[40px] items-center justify-center rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-bg)] px-5 py-2.5 text-xs font-semibold text-[color:var(--nyxo-text)] transition hover:bg-[color:var(--nyxo-surface-2)]"
+                    className="inline-flex min-h-[40px] w-full items-center justify-center rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-bg)] px-5 py-2.5 text-xs font-semibold text-[color:var(--nyxo-text)] transition hover:bg-[color:var(--nyxo-surface-2)] sm:w-auto"
                   >
                     {t(lang, 'المشاهدة بدون ترجمة', 'Watch without subtitles')}
                   </button>
@@ -1977,7 +2015,7 @@ export function NyxoPlayer({
           )}
 
           {/* Silent Background Auto-Detected Drift Suggestion Banner */}
-          {detectedDriftPrompt && !isResyncingSubtitles && subPromptAnswered && (
+          {detectedDriftPrompt && !isResyncingSubtitles && subPromptAnswered && sessionStatus !== 'expired' && (
             <div className="absolute top-4 left-4 z-40 flex items-center gap-2 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)]/95 px-3 py-2 text-xs text-[color:var(--nyxo-text)] shadow-xl backdrop-blur-sm">
               <Wand2 className="h-3.5 w-3.5 shrink-0 text-[color:var(--nyxo-accent)]" />
               <span className="text-[color:var(--nyxo-text-muted)]">
@@ -2047,7 +2085,7 @@ export function NyxoPlayer({
           )}
 
           {/* Auto-Next Episode 5-Second Countdown Overlay */}
-          {autoNextCountdown !== null && hasNextEpisode && onNextEpisode && (
+          {autoNextCountdown !== null && hasNextEpisode && onNextEpisode && sessionStatus !== 'expired' && (
             <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm">
               <div className="w-full max-w-sm space-y-4 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-6 text-center shadow-2xl">
                 <p className="text-sm font-bold text-[color:var(--nyxo-text)]">
@@ -2082,7 +2120,7 @@ export function NyxoPlayer({
           )}
 
           {/* Keyboard Shortcut OSD Indicator */}
-          {osdText && (
+          {osdText && sessionStatus !== 'expired' && (
             <div className="pointer-events-none absolute top-4 left-1/2 z-40 -translate-x-1/2 rounded-lg border border-zinc-700 bg-black/85 px-3.5 py-1.5 text-xs font-bold text-white shadow-lg backdrop-blur-sm">
               {osdText}
             </div>

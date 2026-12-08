@@ -1,5 +1,6 @@
 export type MediaType = 'movie' | 'series' | 'anime' | 'cartoon';
 export type SourceType = 'video' | 'embed';
+export type WatchStatus = 'unwatched' | 'watching' | 'completed';
 
 export interface EpisodeItem {
   number: number;
@@ -61,6 +62,11 @@ export interface LibraryMedia {
   lastWatchedEpisodeTitle?: string;
   lastPositionSeconds: number;
   lastDurationSeconds: number;
+  watchStatus?: WatchStatus;
+  order?: number;
+  runtimeSeconds?: number;
+  addedAt?: unknown;
+  finishedAt?: unknown;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
