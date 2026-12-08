@@ -131,3 +131,52 @@ describe('createRateLimiter', () => {
     expect(setHeader13).toHaveBeenCalledWith('Retry-After', expect.any(String));
   });
 });
+
+describe('POST /api/auth/refresh', () => {
+  it('re-issues nyxo_device_cert cookie for a valid session and returns 401 requiresAuth when invalid', async () => {
+    const http = await import('node:http');
+    const { createApiApp } = await import('./app.ts');
+    const app = createApiApp();
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    try {
+      const token = issueSessionToken({
+        uid: 'user_refresh_1',
+        username: 'refresher',
+        role: 'user',
+        deviceId: 'dev_refresh_123456',
+        epoch: 1,
+      });
+
+      const okRes = await fetch(`http://127.0.0.1:${port}/api/auth/refresh`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-Requested-With': 'NYXO',
+        },
+      });
+      expect(okRes.status).toBe(200);
+      const setCookie = okRes.headers.get('set-cookie') || '';
+      expect(setCookie).toContain('nyxo_device_cert=');
+      expect(setCookie).toContain('HttpOnly');
+      const okJson = await okRes.json();
+      expect(okJson.ok).toBe(true);
+      expect(typeof okJson.sessionToken).toBe('string');
+
+      const unauthRes = await fetch(`http://127.0.0.1:${port}/api/auth/refresh`, {
+        method: 'POST',
+        headers: {
+          'X-Requested-With': 'NYXO',
+        },
+      });
+      expect(unauthRes.status).toBe(401);
+      const unauthJson = await unauthRes.json();
+      expect(unauthJson.requiresAuth).toBe(true);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});

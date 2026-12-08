@@ -18,6 +18,11 @@ import {
   X,
 } from 'lucide-react';
 import type { SourceType, SubtitleTrackOption, WebSourceLink } from '../types/media';
+import {
+  markSessionExpired,
+  refreshActiveSession,
+  useSessionStatus,
+} from '../lib/apiClient';
 import { normalizeVideoSource } from '../lib/formatTime';
 import {
   cleanSubtitleCueText,
@@ -25,6 +30,13 @@ import {
   isSubtitlePromoOrAdBlock,
 } from '../lib/subtitleSanitizer';
 import { t, type AppLang } from '../lib/i18n';
+
+export type SourceErrorKind =
+  | 'none'
+  | 'no_sources'
+  | 'session_expired'
+  | 'network_or_upstream'
+  | 'unaired';
 
 export interface SubtitleResyncResult {
   ok: boolean;
@@ -46,7 +58,12 @@ interface NyxoPlayerProps {
   webSources?: WebSourceLink[];
   availableSubtitles?: SubtitleTrackOption[];
   isSearchingSources?: boolean;
-  sourceFetchError?: string;
+  sourceErrorKind?: SourceErrorKind;
+  unairedAirDate?: string;
+  isReauthenticatingSession?: boolean;
+  reauthError?: string;
+  onReauthenticateSession?: () => Promise<boolean>;
+  isChangingSubLang?: boolean;
   isResyncingSubtitles?: boolean;
   preferredSubLang?: string;
   onChangeSubLang?: (lang: string) => void;
@@ -344,7 +361,12 @@ export function NyxoPlayer({
   webSources = [],
   availableSubtitles = [],
   isSearchingSources = false,
-  sourceFetchError = '',
+  sourceErrorKind = 'none',
+  unairedAirDate = '',
+  isReauthenticatingSession = false,
+  reauthError = '',
+  onReauthenticateSession,
+  isChangingSubLang = false,
   isResyncingSubtitles = false,
   preferredSubLang = 'ar',
   onChangeSubLang,
@@ -359,6 +381,13 @@ export function NyxoPlayer({
   onNextEpisode,
   lang = 'ar',
 }: NyxoPlayerProps) {
+  const sessionStatus = useSessionStatus();
+  const prevSessionStatusRef = useRef(sessionStatus);
+  const lastKnownPlaybackTimeRef = useRef(initialTime || 0);
+  const pendingResumeTimeRef = useRef<number | null>(null);
+  const shouldResumeAfterReauthRef = useRef(false);
+  const [playbackReloadNonce, setPlaybackReloadNonce] = useState(0);
+
   const playerWrapperRef = useRef<HTMLDivElement | null>(null);
   const viewportBoxRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -376,6 +405,7 @@ export function NyxoPlayer({
 
   const [selectedRemoteSubUrl, setSelectedRemoteSubUrl] = useState('');
   const lastWorkingSubUrlRef = useRef('');
+  const failedSubUrlsRef = useRef<Set<string>>(new Set());
   const [cues, setCues] = useState<VttCue[]>([]);
   const [subLoading, setSubLoading] = useState(false);
   const [subTrackError, setSubTrackError] = useState('');
@@ -618,6 +648,7 @@ export function NyxoPlayer({
   useEffect(() => {
     setSelectedRemoteSubUrl('');
     lastWorkingSubUrlRef.current = '';
+    failedSubUrlsRef.current.clear();
     setSubTrackError('');
     setShowSubMenu(false);
     setShowManualLinkBox(false);
@@ -654,12 +685,44 @@ export function NyxoPlayer({
   useEffect(() => {
     setVideoError('');
     setEmbedPlaybackTime(initialTime || 0);
+    lastKnownPlaybackTimeRef.current = initialTime || 0;
+    pendingResumeTimeRef.current = null;
     setEmbedAutoClockActive(false);
     setIsPlaying(false);
     setAutoNextCountdown(null);
     setDetectedDriftPrompt(null);
     hasNativePostMessageTimeRef.current = false;
   }, [sourceUrl, effectiveSourceType, initialTime]);
+
+  // Pause & snapshot position when session expires; resume at same position once re-authenticated
+  useEffect(() => {
+    const prev = prevSessionStatusRef.current;
+    prevSessionStatusRef.current = sessionStatus;
+
+    if (sessionStatus === 'expired' && prev !== 'expired') {
+      const v = videoRef.current;
+      if (v) {
+        if (v.currentTime > 0) {
+          lastKnownPlaybackTimeRef.current = v.currentTime;
+        }
+        v.pause();
+      } else if (embedPlaybackTime > 0) {
+        lastKnownPlaybackTimeRef.current = embedPlaybackTime;
+      }
+      shouldResumeAfterReauthRef.current = true;
+    } else if (sessionStatus === 'active' && prev === 'expired') {
+      if (shouldResumeAfterReauthRef.current) {
+        shouldResumeAfterReauthRef.current = false;
+        const resumePos =
+          lastKnownPlaybackTimeRef.current > 0
+            ? lastKnownPlaybackTimeRef.current
+            : initialTimeRef.current;
+        pendingResumeTimeRef.current = resumePos;
+        setVideoError('');
+        setPlaybackReloadNonce((n) => n + 1);
+      }
+    }
+  }, [sessionStatus, embedPlaybackTime]);
 
   // Sync playbackRate to HTML5 video element
   useEffect(() => {
@@ -741,10 +804,24 @@ export function NyxoPlayer({
     return () => window.clearTimeout(timer);
   }, [autoNextCountdown, onNextEpisode]);
 
-  const handleAnswerSubtitlePrompt = (enableSubs: boolean) => {
+  const handleAnswerSubtitlePrompt = async (enableSubs: boolean) => {
     setSubEnabled(enableSubs);
     setSubPromptAnswered(true);
     if (effectiveSourceType === 'video' && videoRef.current) {
+      if (/^\/api\/stream\//i.test(effectiveUrl)) {
+        const outcome = await refreshActiveSession();
+        if (outcome === 'expired') return;
+        if (outcome === 'network_error') {
+          setVideoError(
+            t(
+              lang,
+              'تعذر الاتصال بالخادم لتجهيز البث. حاول مجدداً.',
+              'Could not reach the server to start playback. Please retry.'
+            )
+          );
+          return;
+        }
+      }
       videoRef.current.play().catch(() => {
         // user can press native play button if browser blocks programmatic play
       });
@@ -961,14 +1038,12 @@ export function NyxoPlayer({
     setSubLoading(true);
     fetch(normalizedFetchUrl, { signal: controller.signal, credentials: 'same-origin' })
       .then(async (res) => {
+        if (res.status === 401 && normalizedFetchUrl.startsWith('/api/')) {
+          markSessionExpired();
+          throw new Error('__SESSION_EXPIRED__');
+        }
         if (!res.ok) {
-          const ct = (res.headers.get('content-type') || '').toLowerCase();
-          let errMsg = '';
-          if (ct.includes('application/json')) {
-            const j = await res.json().catch(() => null);
-            if (typeof j?.error === 'string') errMsg = j.error;
-          }
-          throw new Error(errMsg || t(lang, 'تعذر تحميل ملف الترجمة المختار', 'Failed to load selected subtitle file'));
+          throw new Error('__SUBTITLE_FETCH_FAILED__');
         }
         const buf = new Uint8Array(await res.arrayBuffer());
         return decodeSubtitleBytes(buf);
@@ -978,32 +1053,69 @@ export function NyxoPlayer({
         const parsed = text ? parseSubtitleCues(text) : [];
         if (parsed.length > 0) {
           lastWorkingSubUrlRef.current = effectiveSubUrl;
+          failedSubUrlsRef.current.delete(effectiveSubUrl);
           setSubTrackError('');
           setCues(parsed);
-        } else if (lastWorkingSubUrlRef.current && effectiveSubUrl !== lastWorkingSubUrlRef.current) {
-          setSelectedRemoteSubUrl(lastWorkingSubUrlRef.current);
-          const msg = t(lang, 'ملف الترجمة فارغ — تم الإبقاء على الترجمة الحالية', 'Subtitle file is empty — kept current track');
-          setSubTrackError(msg);
-          showOsd(msg);
         } else {
-          setCues([]);
+          failedSubUrlsRef.current.add(effectiveSubUrl);
+          if (lastWorkingSubUrlRef.current && effectiveSubUrl !== lastWorkingSubUrlRef.current) {
+            setSelectedRemoteSubUrl(lastWorkingSubUrlRef.current);
+            const msg = t(
+              lang,
+              'تعذر قراءة ملف الترجمة المختار — تم الإبقاء على الترجمة الحالية.',
+              'Could not read the selected subtitle file — kept current track.'
+            );
+            setSubTrackError(msg);
+            showOsd(msg);
+          } else {
+            const msg = t(
+              lang,
+              'تعذر قراءة ملف الترجمة المختار. اختر ملف ترجمة آخر من القائمة.',
+              'Could not read the selected subtitle file. Please choose another subtitle source.'
+            );
+            setCues([]);
+            setSubTrackError(msg);
+            showOsd(msg);
+          }
         }
       })
       .catch((err) => {
         if (cancelled) return;
+        if (err instanceof Error && err.message === '__SESSION_EXPIRED__') {
+          return;
+        }
+        failedSubUrlsRef.current.add(effectiveSubUrl);
         const isAbort = err instanceof DOMException && err.name === 'AbortError';
-        const msg = isAbort
-          ? t(lang, 'استغرق تجهيز الترجمة البديلة وقتاً طويلاً — يمكنك تجربة ملف آخر من القائمة', 'Preparing alternative subtitle timed out — try another file')
-          : err instanceof Error && err.message
-          ? err.message
-          : t(lang, 'تعذر تحميل الترجمة البديلة — تم الإبقاء على الترجمة الحالية', 'Failed to load subtitle — kept current track');
         if (lastWorkingSubUrlRef.current && effectiveSubUrl !== lastWorkingSubUrlRef.current) {
+          const msg = isAbort
+            ? t(
+                lang,
+                'استغرق تجهيز الترجمة البديلة وقتاً طويلاً — تم الإبقاء على الترجمة الحالية.',
+                'Preparing subtitle timed out — kept current track.'
+              )
+            : t(
+                lang,
+                'تعذر قراءة ملف الترجمة المختار — تم الإبقاء على الترجمة الحالية.',
+                'Could not read the selected subtitle file — kept current track.'
+              );
           setSelectedRemoteSubUrl(lastWorkingSubUrlRef.current);
           setSubTrackError(msg);
           showOsd(msg);
         } else {
+          const msg = isAbort
+            ? t(
+                lang,
+                'استغرق تحميل ملف الترجمة وقتاً طويلاً. اختر ملف ترجمة آخر من القائمة.',
+                'Subtitle download timed out. Please choose another subtitle source.'
+              )
+            : t(
+                lang,
+                'تعذر قراءة ملف الترجمة المختار. اختر ملف ترجمة آخر من القائمة.',
+                'Could not read the selected subtitle file. Please choose another subtitle source.'
+              );
           setSubTrackError(msg);
           setCues([]);
+          showOsd(msg);
         }
       })
       .finally(() => {
@@ -1015,9 +1127,9 @@ export function NyxoPlayer({
       window.clearTimeout(timeoutId);
       controller.abort();
     };
-  }, [effectiveSubUrl, showOsd]);
+  }, [effectiveSubUrl, showOsd, lang]);
 
-  // Direct / HLS <video> setup — strictly tied ONLY to [effectiveUrl, effectiveSourceType] so pause/play/fullscreen/HUD never destroy the buffer
+  // Direct / HLS <video> setup — strictly tied ONLY to [effectiveUrl, effectiveSourceType, playbackReloadNonce] so pause/play/fullscreen/HUD never destroy the buffer
   useEffect(() => {
     const v = videoRef.current;
     if (!v || effectiveSourceType !== 'video' || !effectiveUrl) {
@@ -1028,18 +1140,26 @@ export function NyxoPlayer({
       return;
     }
 
-    setVideoError('');
-    if (hlsRef.current) {
-      hlsRef.current.destroy();
-      hlsRef.current = null;
+    if (sessionStatus === 'expired') {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+      return;
     }
 
+    let cancelled = false;
     let mediaRecoverAttempted = false;
     let networkRecoverAttempts = 0;
 
     const onReady = () => {
+      if (cancelled) return;
       v.playbackRate = playbackRateRef.current;
-      const resumeAt = initialTimeRef.current;
+      const resumeAt =
+        pendingResumeTimeRef.current !== null
+          ? pendingResumeTimeRef.current
+          : initialTimeRef.current;
+      pendingResumeTimeRef.current = null;
       if (resumeAt > 1 && Math.abs(v.currentTime - resumeAt) > 2) {
         v.currentTime = resumeAt;
       }
@@ -1052,72 +1172,126 @@ export function NyxoPlayer({
       }
     };
 
-    if (isHlsUrl(effectiveUrl)) {
-      if (Hls.isSupported()) {
-        const hls = new Hls({
-          enableWorker: true,
-          lowLatencyMode: false,
-          startFragPrefetch: true,
-          maxBufferLength: 60,
-          maxMaxBufferLength: 120,
-          backBufferLength: 30,
-          fragLoadingTimeOut: 20000,
-          fragLoadingMaxRetry: 6,
-          fragLoadingRetryDelay: 400,
-          fragLoadingMaxRetryTimeout: 12000,
-          manifestLoadingMaxRetry: 4,
-          levelLoadingMaxRetry: 4,
-          nudgeMaxRetry: 8,
-          xhrSetup: (xhr) => {
-            xhr.withCredentials = true;
-          },
-        });
-        hlsRef.current = hls;
-        hls.loadSource(effectiveUrl);
-        hls.attachMedia(v);
-        hls.on(Hls.Events.MANIFEST_PARSED, onReady);
-        hls.on(Hls.Events.ERROR, (_evt, data) => {
-          if (!data.fatal) return;
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRecoverAttempts < 2) {
-            networkRecoverAttempts += 1;
-            hls.startLoad();
-            return;
-          }
-          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !mediaRecoverAttempted) {
-            mediaRecoverAttempted = true;
-            hls.recoverMediaError();
-            return;
-          }
-          const switched = onFailoverRef.current?.(effectiveUrl);
-          if (switched) {
-            showOsd(t(lang, 'تعذر هذا السيرفر — جاري التبديل لمصدر بديل...', 'Server failed — switching to backup stream...'));
-          } else {
-            setVideoError(t(lang, 'تعذر تشغيل هذا البث حالياً. اضغط إعادة البحث لتجربة مصدر بديل.', 'Stream playback failed. Try re-searching for another source.'));
-          }
-        });
-        return () => {
-          hls.destroy();
-          hlsRef.current = null;
-        };
+    const startPlaybackPipeline = async () => {
+      setVideoError('');
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
       }
-      if (v.canPlayType('application/vnd.apple.mpegurl')) {
-        v.src = effectiveUrl;
-      } else {
-        setVideoError(t(lang, 'المتصفح لا يدعم تشغيل بث M3U8 مباشرة.', 'Your browser does not support M3U8 playback natively.'));
-      }
-    } else {
-      v.src = effectiveUrl;
-    }
 
-    v.addEventListener('loadedmetadata', onReady);
+      if (/^\/api\/stream\//i.test(effectiveUrl)) {
+        const outcome = await refreshActiveSession();
+        if (cancelled) return;
+        if (outcome === 'expired') {
+          if (v.currentTime > 0) {
+            lastKnownPlaybackTimeRef.current = v.currentTime;
+          }
+          shouldResumeAfterReauthRef.current = true;
+          return;
+        }
+        if (outcome === 'network_error') {
+          setVideoError(
+            t(
+              lang,
+              'حدث خطأ في الشبكة أثناء التحقق من الجلسة. حاول مجدداً.',
+              'Network error while checking your session. Please retry.'
+            )
+          );
+          return;
+        }
+      }
+
+      if (cancelled) return;
+
+      if (isHlsUrl(effectiveUrl)) {
+        if (Hls.isSupported()) {
+          const hls = new Hls({
+            enableWorker: true,
+            lowLatencyMode: false,
+            startFragPrefetch: true,
+            maxBufferLength: 60,
+            maxMaxBufferLength: 120,
+            backBufferLength: 30,
+            fragLoadingTimeOut: 20000,
+            fragLoadingMaxRetry: 6,
+            fragLoadingRetryDelay: 400,
+            fragLoadingMaxRetryTimeout: 12000,
+            manifestLoadingMaxRetry: 4,
+            levelLoadingMaxRetry: 4,
+            nudgeMaxRetry: 8,
+            xhrSetup: (xhr) => {
+              xhr.withCredentials = true;
+            },
+          });
+          hlsRef.current = hls;
+          hls.loadSource(effectiveUrl);
+          hls.attachMedia(v);
+          hls.on(Hls.Events.MANIFEST_PARSED, onReady);
+          hls.on(Hls.Events.ERROR, (_evt, data) => {
+            const httpStatus = Number(
+              data?.response?.code ??
+                (data?.networkDetails as { status?: number } | undefined)?.status ??
+                0
+            );
+            if (httpStatus === 401) {
+              if (v.currentTime > 0) {
+                lastKnownPlaybackTimeRef.current = v.currentTime;
+              }
+              shouldResumeAfterReauthRef.current = true;
+              hls.destroy();
+              hlsRef.current = null;
+              markSessionExpired();
+              return;
+            }
+            if (!data.fatal) return;
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRecoverAttempts < 2) {
+              networkRecoverAttempts += 1;
+              hls.startLoad();
+              return;
+            }
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !mediaRecoverAttempted) {
+              mediaRecoverAttempted = true;
+              hls.recoverMediaError();
+              return;
+            }
+            const switched = onFailoverRef.current?.(effectiveUrl);
+            if (switched) {
+              showOsd(t(lang, 'تعذر هذا السيرفر — جاري التبديل لمصدر بديل...', 'Server failed — switching to backup stream...'));
+            } else {
+              setVideoError(
+                t(
+                  lang,
+                  'حدث خطأ في الشبكة أو تعذر تشغيل هذا البث من المزود الحالي.',
+                  'Playback failed due to a network or upstream stream error.'
+                )
+              );
+            }
+          });
+          return;
+        }
+        if (v.canPlayType('application/vnd.apple.mpegurl')) {
+          v.src = effectiveUrl;
+        } else {
+          setVideoError(t(lang, 'المتصفح لا يدعم تشغيل بث M3U8 مباشرة.', 'Your browser does not support M3U8 playback natively.'));
+        }
+      } else {
+        v.src = effectiveUrl;
+      }
+
+      v.addEventListener('loadedmetadata', onReady);
+    };
+
+    void startPlaybackPipeline();
+
     return () => {
+      cancelled = true;
       v.removeEventListener('loadedmetadata', onReady);
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
     };
-  }, [effectiveUrl, effectiveSourceType]);
+  }, [effectiveUrl, effectiveSourceType, playbackReloadNonce, sessionStatus, lang, showOsd]);
 
   // PostMessage time listener for fallback embeds if direct video wasn't available
   useEffect(() => {
@@ -1268,8 +1442,28 @@ export function NyxoPlayer({
   const showPrePlaySubPrompt =
     !isArabicOrigin && Boolean(effectiveUrl) && !subPromptAnswered && !videoError;
 
+  const nextAlternateSubtitle = availableSubtitles.find(
+    (s) => s.vttUrl && s.vttUrl !== effectiveSubUrl && !failedSubUrlsRef.current.has(s.vttUrl)
+  );
+
+  const handleSelectAlternativeSubtitle = useCallback(() => {
+    if (!nextAlternateSubtitle) {
+      setShowSubMenu(true);
+      return;
+    }
+    setSubTrackError('');
+    setSelectedRemoteSubUrl(nextAlternateSubtitle.vttUrl);
+    setSubEnabled(true);
+    setSubPromptAnswered(true);
+    manualOffsetTouchedRef.current = false;
+    setSubtitleOffsetSec(0);
+    if (!nextAlternateSubtitle.isNaturalAlt) {
+      onChangeSource(effectiveUrl, effectiveSourceType, nextAlternateSubtitle.vttUrl);
+    }
+  }, [nextAlternateSubtitle, onChangeSource, effectiveUrl, effectiveSourceType]);
+
   return (
-    <div className="w-full overflow-hidden rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border)] bg-black shadow-[0_24px_80px_rgba(0,0,0,0.85)]">
+    <div className="w-full rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border)] bg-black shadow-[0_24px_80px_rgba(0,0,0,0.85)]">
       {/* Fullscreenable Theater Container (Edge-to-Edge Video + In-Frame Subtitles + Auto-Hiding HUD) */}
       <div
         ref={playerWrapperRef}
@@ -1283,10 +1477,10 @@ export function NyxoPlayer({
         }}
         className={
           isViewportFullscreen
-            ? 'fixed inset-0 z-50 h-screen w-screen bg-black'
+            ? 'fixed inset-0 z-50 h-screen w-screen overflow-hidden bg-black'
             : isNativeFullscreen
-            ? 'relative h-full w-full bg-black'
-            : 'relative w-full bg-black'
+            ? 'relative h-full w-full overflow-hidden bg-black'
+            : 'relative w-full overflow-hidden rounded-t-[var(--nyxo-radius-card)] bg-black'
         }
       >
         {/* Edge Reveal Sensor & Floating Auto-Hiding Fullscreen HUD */}
@@ -1388,7 +1582,7 @@ export function NyxoPlayer({
                 ref={videoRef}
                 controls
                 playsInline
-                controlsList="nofullscreen"
+                controlsList="nofullscreen noplaybackrate"
                 crossOrigin="anonymous"
                 onLoadedMetadata={recomputeVideoFrameBounds}
                 onDoubleClick={(e) => {
@@ -1397,11 +1591,42 @@ export function NyxoPlayer({
                 }}
                 onError={() => {
                   if (hlsRef.current) return;
+                  const v = videoRef.current;
+                  if (v && v.currentTime > 0) {
+                    lastKnownPlaybackTimeRef.current = v.currentTime;
+                  }
+                  if (/^\/api\/stream\//i.test(effectiveUrl)) {
+                    void refreshActiveSession({ force: true }).then((outcome) => {
+                      if (outcome === 'expired') {
+                        shouldResumeAfterReauthRef.current = true;
+                        return;
+                      }
+                      const switched = onFailoverRef.current?.(effectiveUrl);
+                      if (switched) {
+                        showOsd(t(lang, 'تعذر هذا السيرفر — جاري التبديل لمصدر بديل...', 'Server failed — switching to backup stream...'));
+                      } else {
+                        setVideoError(
+                          t(
+                            lang,
+                            'حدث خطأ في الشبكة أو تعذر تشغيل هذا البث مباشرة.',
+                            'Playback failed due to a network or upstream error.'
+                          )
+                        );
+                      }
+                    });
+                    return;
+                  }
                   const switched = onFailoverRef.current?.(effectiveUrl);
                   if (switched) {
                     showOsd(t(lang, 'تعذر هذا السيرفر — جاري التبديل لمصدر بديل...', 'Server failed — switching to backup stream...'));
                   } else if (!videoError) {
-                    setVideoError(t(lang, 'تعذر تشغيل هذا البث مباشرة.', 'Direct playback failed for this stream.'));
+                    setVideoError(
+                      t(
+                        lang,
+                        'حدث خطأ في الشبكة أو تعذر تشغيل هذا البث مباشرة.',
+                        'Direct playback failed due to a network or stream error.'
+                      )
+                    );
                   }
                 }}
                 className="h-full w-full bg-black object-contain"
@@ -1412,6 +1637,9 @@ export function NyxoPlayer({
                 onPause={() => {
                   setIsPlaying(false);
                   if (videoRef.current) {
+                    if (videoRef.current.currentTime > 0) {
+                      lastKnownPlaybackTimeRef.current = videoRef.current.currentTime;
+                    }
                     onProgressRef.current?.(
                       videoRef.current.currentTime,
                       videoRef.current.duration || 0
@@ -1433,6 +1661,9 @@ export function NyxoPlayer({
                 onTimeUpdate={() => {
                   const v = videoRef.current;
                   if (!v) return;
+                  if (v.currentTime > 0) {
+                    lastKnownPlaybackTimeRef.current = v.currentTime;
+                  }
                   const now = Date.now();
                   if (now - lastProgressSaveRef.current > 5000) {
                     lastProgressSaveRef.current = now;
@@ -1441,19 +1672,34 @@ export function NyxoPlayer({
                 }}
               />
 
-              {videoError && (
+              {videoError && sessionStatus !== 'expired' && (
                 <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-black/90 p-6 text-center">
                   <AlertCircle className="h-8 w-8 text-white" />
                   <p className="max-w-md text-xs text-zinc-200">{videoError}</p>
+                  {isSearchingSources && (
+                    <p className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-300">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>{t(lang, 'جاري البحث عن مصادر بث بديلة...', 'Searching for working stream sources...')}</span>
+                    </p>
+                  )}
                   <div className="flex flex-wrap items-center justify-center gap-2">
                     {onSearchSources && (
                       <button
                         type="button"
+                        disabled={isSearchingSources}
                         onClick={onSearchSources}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-white px-4 py-2 text-xs font-bold text-black hover:bg-zinc-200"
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-white px-4 py-2 text-xs font-bold text-black hover:bg-zinc-200 disabled:cursor-wait disabled:opacity-70"
                       >
-                        <RefreshCw className="h-3.5 w-3.5" />
-                        <span>{t(lang, 'إعادة البحث عن بث شغال', 'Re-search Working Stream')}</span>
+                        {isSearchingSources ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {isSearchingSources
+                            ? t(lang, 'جاري البحث عن مصادر البث...', 'Searching for sources...')
+                            : t(lang, 'إعادة البحث عن بث شغال', 'Re-search Working Stream')}
+                        </span>
                       </button>
                     )}
                     <a
@@ -1496,16 +1742,36 @@ export function NyxoPlayer({
                   </div>
                   <div className="max-w-md space-y-1.5">
                     <p className="text-base font-bold text-[color:var(--nyxo-text)]">
-                      {isArabicOrigin
-                        ? t(lang, 'هذا العمل غير متاح للبث التلقائي حالياً', 'Auto-streaming unavailable for this title right now')
-                        : t(lang, 'لم يتم العثور على بث شغال حالياً', 'No working stream found right now')}
+                      {sourceErrorKind === 'session_expired'
+                        ? t(lang, 'انتهت صلاحية الجلسة', 'Your session ended')
+                        : sourceErrorKind === 'network_or_upstream'
+                        ? t(lang, 'تعذر الاتصال بمزود المصادر', 'Upstream source request failed')
+                        : sourceErrorKind === 'unaired'
+                        ? t(lang, 'لم تُعرض الحلقة بعد', 'Episode not aired yet')
+                        : t(lang, 'لا تتوفر مصادر بث لهذا العمل حالياً', 'No sources available for this title')}
                     </p>
                     <p className="text-xs leading-relaxed text-[color:var(--nyxo-text-muted)]">
-                      {sourceFetchError
-                        ? sourceFetchError
+                      {sourceErrorKind === 'session_expired'
+                        ? t(
+                            lang,
+                            'جلستك غير صالحة أو انتهت صلاحيتها. سجّل الدخول مجدداً للمتابعة.',
+                            'Your session is invalid or expired. Sign in again to continue.'
+                          )
+                        : sourceErrorKind === 'network_or_upstream'
+                        ? t(
+                            lang,
+                            'فشل الاتصال بمزود المصادر أو انتهت مهلة الاستجابة. يمكنك إعادة المحاولة بعد لحظات.',
+                            'Failed to reach the upstream source provider. Please try again shortly.'
+                          )
+                        : sourceErrorKind === 'unaired' && unairedAirDate
+                        ? t(
+                            lang,
+                            `هذه الحلقة لم تُعرض رسمياً بعد (موعد العرض المتوقع: ${unairedAirDate}).`,
+                            `This episode has not aired yet (Expected air date: ${unairedAirDate}).`
+                          )
                         : isArabicOrigin
-                        ? t(lang, 'جرّب إعادة البحث التلقائي أو إلصاق رابط مشاهدة مباشر.', 'Try re-searching or paste a direct stream URL.')
-                        : t(lang, 'اضغط إعادة الفحص لاختبار روابط البث المباشر المتاحة لهذه الحلقة.', 'Press Re-scan to test available stream servers for this episode.')}
+                        ? t(lang, 'لم يتم العثور على روابط تشغيل متاحة لهذا العمل حالياً. يمكنك إعادة البحث أو إلصاق رابط مباشر.', 'No playable streams were found for this title right now. You can re-search or paste a direct URL.')
+                        : t(lang, 'لم يتم العثور على روابط تشغيل متاحة لهذا العمل حالياً.', 'No playable streams are available for this title right now.')}
                     </p>
                   </div>
 
@@ -1513,8 +1779,9 @@ export function NyxoPlayer({
                     {onSearchSources && (
                       <button
                         type="button"
+                        disabled={isSearchingSources}
                         onClick={onSearchSources}
-                        className="inline-flex min-h-[40px] items-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-5 py-2.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)]"
+                        className="inline-flex min-h-[40px] items-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-5 py-2.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] disabled:cursor-wait disabled:opacity-70"
                       >
                         <RefreshCw className="h-3.5 w-3.5" />
                         <span>{t(lang, 'إعادة البحث التلقائي', 'Re-scan Automatically')}</span>
@@ -1556,8 +1823,57 @@ export function NyxoPlayer({
             </div>
           )}
 
+          {/* Session Expired Recovery Modal Over Player (works in normal & fullscreen modes) */}
+          {sessionStatus === 'expired' && (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="player-session-expired-title"
+              className="absolute inset-0 z-40 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm"
+            >
+              <div className="w-full max-w-sm space-y-4 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-6 text-center shadow-2xl">
+                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-red-500/35 bg-red-950/35 text-red-200">
+                  <AlertCircle className="h-6 w-6" />
+                </div>
+                <div className="space-y-1.5">
+                  <h3
+                    id="player-session-expired-title"
+                    className="text-base font-bold text-[color:var(--nyxo-text)]"
+                  >
+                    {t(lang, 'انتهت صلاحية الجلسة', 'Your session ended')}
+                  </h3>
+                  <p className="text-xs leading-relaxed text-[color:var(--nyxo-text-muted)]">
+                    {t(
+                      lang,
+                      'انتهت جلستك الحالية. سجّل الدخول مجدداً لاستكمال التشغيل من نفس النقطة.',
+                      'Your session expired. Sign in again to resume playback from your current position.'
+                    )}
+                  </p>
+                  {reauthError && (
+                    <p className="pt-1 text-xs text-red-300">{reauthError}</p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  disabled={isReauthenticatingSession}
+                  onClick={() => {
+                    void onReauthenticateSession?.();
+                  }}
+                  className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-5 py-2.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${isReauthenticatingSession ? 'animate-spin' : ''}`} />
+                  <span>
+                    {isReauthenticatingSession
+                      ? t(lang, 'جاري تجديد الجلسة...', 'Signing in...')
+                      : t(lang, 'تسجيل الدخول مجدداً', 'Sign in again')}
+                  </span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Pre-Playback Arabic Subtitle Confirmation Prompt */}
-          {showPrePlaySubPrompt && (
+          {showPrePlaySubPrompt && sessionStatus !== 'expired' && (
             <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
               <div className="w-full max-w-md space-y-4 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-6 text-center shadow-2xl">
                 <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)] text-[color:var(--nyxo-accent)]">
@@ -1617,13 +1933,49 @@ export function NyxoPlayer({
                 }
                 className="rounded-lg bg-[color:var(--nyxo-accent)] px-2.5 py-1 text-[11px] font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)]"
               >
-                {t(lang, 'مزامنة تلقائية', 'Auto Sync')}
+                {t(lang, 'تطبيق التوقيت', 'Apply timing')}
               </button>
               <button
                 type="button"
                 onClick={() => setDetectedDriftPrompt(null)}
                 className="rounded p-1 text-[color:var(--nyxo-text-muted)] transition hover:text-[color:var(--nyxo-text)]"
                 aria-label={t(lang, 'تجاهل', 'Dismiss')}
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Corrupt/Unreadable Subtitle Notification Banner */}
+          {subTrackError && !showSubMenu && sessionStatus !== 'expired' && subPromptAnswered && (
+            <div
+              role="status"
+              className="absolute top-4 right-4 z-30 flex max-w-md flex-wrap items-center gap-2 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)]/95 px-3 py-2 text-xs text-[color:var(--nyxo-text)] shadow-xl backdrop-blur-sm"
+            >
+              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+              <span className="flex-1 leading-snug text-zinc-200">{subTrackError}</span>
+              {nextAlternateSubtitle ? (
+                <button
+                  type="button"
+                  onClick={handleSelectAlternativeSubtitle}
+                  className="rounded-lg bg-[color:var(--nyxo-accent)] px-2.5 py-1 text-[11px] font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)]"
+                >
+                  {t(lang, 'تجربة مصدر آخر', 'Try another source')}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setShowSubMenu(true)}
+                  className="rounded-lg border border-zinc-700 bg-black px-2.5 py-1 text-[11px] font-semibold text-white transition hover:border-white"
+                >
+                  {t(lang, 'قائمة الترجمات', 'Subtitle sources')}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSubTrackError('')}
+                className="rounded p-1 text-[color:var(--nyxo-text-muted)] transition hover:text-[color:var(--nyxo-text)]"
+                aria-label={t(lang, 'إغلاق', 'Dismiss')}
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -1691,7 +2043,7 @@ export function NyxoPlayer({
       </div>
 
       {/* Clean Minimal Control Strip */}
-      <div className="relative flex flex-wrap items-center justify-between gap-3 border-t border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-4 py-3.5">
+      <div className="relative flex flex-wrap items-center justify-between gap-3 rounded-b-[var(--nyxo-radius-card)] border-t border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-4 py-3.5">
         {/* Active Stream Info / Clean Auto-Backup Switcher */}
         <div className="flex flex-wrap items-center gap-2">
           {webSources.length > 0 ? (
@@ -1716,12 +2068,21 @@ export function NyxoPlayer({
                   </button>
                 );
               })}
+              {isSearchingSources && (
+                <span className="inline-flex items-center gap-1.5 text-xs text-[color:var(--nyxo-text-muted)]">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>{t(lang, 'جاري البحث عن المصادر...', 'Searching sources...')}</span>
+                </span>
+              )}
             </>
           ) : (
-            <span className="text-xs text-[color:var(--nyxo-text-muted)]">
-              {isSearchingSources
-                ? t(lang, 'جاري فحص أفضل بث مباشر...', 'Checking best stream...')
-                : episodeBadge || title}
+            <span className="inline-flex items-center gap-1.5 text-xs text-[color:var(--nyxo-text-muted)]">
+              {isSearchingSources && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              <span>
+                {isSearchingSources
+                  ? t(lang, 'جاري البحث عن مصادر البث...', 'Searching for stream sources...')
+                  : episodeBadge || title}
+              </span>
             </span>
           )}
         </div>
@@ -1775,9 +2136,9 @@ export function NyxoPlayer({
               </button>
 
               {showSubMenu && (
-                <div className="absolute bottom-full left-0 z-40 mb-2 w-[340px] max-w-[92vw] space-y-3 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)]/95 p-4 shadow-2xl backdrop-blur-xl sm:w-[390px]">
+                <div className="absolute bottom-full end-0 z-40 mb-2 w-[min(390px,calc(100vw-2rem))] max-h-[min(68vh,460px)] overflow-y-auto overscroll-contain space-y-2.5 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)]/95 p-3.5 shadow-2xl backdrop-blur-xl">
                   <div className="flex items-center justify-between gap-2 border-b border-zinc-800 pb-2.5">
-                    <div className="space-y-0.5">
+                    <div className="min-w-0 space-y-0.5">
                       <span className="block text-xs font-bold text-white">
                         {t(lang, 'الترجمات المتاحة والمزامنة', 'Subtitles & Sync')}
                       </span>
@@ -1791,7 +2152,7 @@ export function NyxoPlayer({
                         setSubPromptAnswered(true);
                         setSubEnabled((v) => !v);
                       }}
-                      className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
+                      className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
                         subEnabled
                           ? 'bg-white text-black'
                           : 'border border-zinc-700 bg-black text-zinc-300 hover:border-white'
@@ -1802,8 +2163,16 @@ export function NyxoPlayer({
                   </div>
 
                   {onChangeSubLang && !isArabicOrigin && (
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] text-zinc-400">{t(lang, 'اللغة:', 'Language:')}</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[11px] text-zinc-400">{t(lang, 'اللغة:', 'Language:')}</span>
+                        {isChangingSubLang && (
+                          <span className="inline-flex items-center gap-1 text-[10px] text-zinc-300">
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                            <span>{t(lang, 'جاري الجلب...', 'Loading...')}</span>
+                          </span>
+                        )}
+                      </div>
                       <div className="flex flex-wrap gap-1">
                         {(
                           [
@@ -1817,8 +2186,9 @@ export function NyxoPlayer({
                           <button
                             key={lng.id}
                             type="button"
+                            disabled={isChangingSubLang}
                             onClick={() => onChangeSubLang(lng.id)}
-                            className={`rounded-lg px-2 py-0.5 text-[11px] font-semibold transition ${
+                            className={`rounded-lg px-2 py-0.5 text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
                               preferredSubLang === lng.id
                                 ? 'bg-white text-black'
                                 : 'border border-zinc-800 bg-black text-zinc-400 hover:text-white'
@@ -1831,26 +2201,38 @@ export function NyxoPlayer({
                     </div>
                   )}
 
+                  {subTrackError && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-950/35 px-2.5 py-2 text-[11px] text-amber-100">
+                      <div className="flex min-w-0 flex-1 items-start gap-1.5">
+                        <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
+                        <span className="leading-snug">{subTrackError}</span>
+                      </div>
+                      {nextAlternateSubtitle && (
+                        <button
+                          type="button"
+                          onClick={handleSelectAlternativeSubtitle}
+                          className="shrink-0 rounded-md bg-white px-2.5 py-1 text-[10px] font-bold text-black transition hover:bg-zinc-200"
+                        >
+                          {t(lang, 'تجربة مصدر آخر', 'Try another')}
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                   {availableSubtitles.length > 0 ? (
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between">
                         <span className="text-[11px] font-semibold text-zinc-300">
                           {t(lang, 'أشهر الترجمات المتاحة', 'Available Subtitles')} ({availableSubtitles.length})
                         </span>
-                        {subLoading && (
+                        {(subLoading || isChangingSubLang) && (
                           <span className="inline-flex items-center gap-1 text-[10px] text-zinc-400">
                             <Loader2 className="h-3 w-3 animate-spin" />
                             <span>{t(lang, 'جاري التحميل...', 'Loading...')}</span>
                           </span>
                         )}
                       </div>
-                      {subTrackError && (
-                        <div className="flex items-start gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900/90 px-2.5 py-1.5 text-[11px] text-zinc-200">
-                          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-300" />
-                          <span className="leading-snug">{subTrackError}</span>
-                        </div>
-                      )}
-                      <div className="max-h-52 space-y-1.5 overflow-y-auto pl-1">
+                      <div className="max-h-36 space-y-1.5 overflow-y-auto pl-1">
                         {availableSubtitles.map((sub, idx) => {
                           const isSelected = sub.vttUrl === effectiveSubUrl;
                           const isThisLoading = isSelected && subLoading;
@@ -1919,7 +2301,7 @@ export function NyxoPlayer({
                     </div>
                   ) : (
                     <p className="text-[11px] text-zinc-500">
-                      {subLoading
+                      {subLoading || isChangingSubLang
                         ? t(lang, 'جاري تحميل أشهر ملفات الترجمة...', 'Loading top subtitle tracks...')
                         : t(lang, 'لا توجد ملفات ترجمة خارجية متاحة لهذه الحلقة حالياً.', 'No external subtitles available for this episode.')}
                     </p>
@@ -1980,9 +2362,9 @@ export function NyxoPlayer({
                         </p>
                       </div>
 
-                      <div className="flex items-center justify-between gap-1.5 border-t border-zinc-800 pt-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-zinc-800 pt-2.5">
                         <span className="text-[11px] text-zinc-400">{t(lang, 'حجم الخط:', 'Font Size:')}</span>
-                        <div className="flex gap-1">
+                        <div className="flex flex-wrap gap-1">
                           {(['sm', 'md', 'lg'] as const).map((sz) => (
                             <button
                               key={sz}
@@ -2024,23 +2406,6 @@ export function NyxoPlayer({
                 </div>
               )}
             </div>
-          )}
-
-          {onResyncSubtitles && !isArabicOrigin && (availableSubtitles.length > 0 || cues.length > 0) && (
-            <button
-              type="button"
-              disabled={isResyncingSubtitles}
-              onClick={handleAutoResyncClick}
-              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] px-3 py-1.5 text-xs font-semibold text-[color:var(--nyxo-text-muted)] transition hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] disabled:opacity-50 whitespace-nowrap"
-              title={t(lang, 'تحليل الصوت والترجمة ومزامنتهما تلقائياً', 'Analyze audio and auto-sync subtitles')}
-            >
-              {isResyncingSubtitles ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Wand2 className="h-3.5 w-3.5 text-[color:var(--nyxo-accent)]" />
-              )}
-              <span>{isResyncingSubtitles ? t(lang, 'جاري التحليل...', 'Analyzing...') : t(lang, 'مزامنة تلقائية', 'Auto Sync')}</span>
-            </button>
           )}
 
           <button

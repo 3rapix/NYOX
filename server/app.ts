@@ -8,7 +8,7 @@ import {
   discoverMedia,
   fetchRemainingSeasons,
   findSubtitlesForMedia,
-  findWatchSourcesForEpisode,
+  findWatchSourcesWithStatus,
   generateNaturalArabicVtt,
   getCachedTranslatedVtt,
   resyncSubtitlesForMedia,
@@ -329,7 +329,7 @@ export function createApiApp(): express.Express {
       const rawEp = Number(req.body?.episodeNumber);
       const episodeNumber = Number.isFinite(rawEp) ? Math.max(1, Math.min(2500, Math.trunc(rawEp))) : 1;
 
-      const sources = await findWatchSourcesForEpisode({
+      const result = await findWatchSourcesWithStatus({
         title,
         mediaType,
         imdbId,
@@ -352,10 +352,10 @@ export function createApiApp(): express.Express {
         originalLanguage:
           typeof req.body?.originalLanguage === 'string' ? req.body.originalLanguage.trim().slice(0, 12) : undefined,
       });
-      res.json({ sources });
+      res.json({ sources: result.sources, upstreamFailed: result.upstreamFailed });
     } catch (error) {
       console.error('Find sources error:', error);
-      res.status(500).json({ error: 'تعذر البحث عن مصادر البث.' });
+      res.status(502).json({ error: 'تعذر الاتصال بمزود المصادر.', upstreamFailed: true, sources: [] });
     }
   });
 

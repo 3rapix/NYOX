@@ -1769,6 +1769,13 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
 
     if (rec.role === 'admin' && isVerifiedAdminIdentity(verified)) {
       if (validCookie) {
+        setDeviceCertCookie(req, res, {
+          uid: rec.uid,
+          role: 'admin',
+          deviceId,
+          epoch: rec.trustEpoch,
+          approved: true,
+        });
         const sessionToken = issueSessionToken({
           uid: rec.uid,
           username: rec.username,
@@ -1780,6 +1787,7 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
           authenticated: true,
           role: 'admin',
           sessionToken,
+          expiresInMs: SESSION_TTL_MS,
         });
         return;
       }
@@ -1797,6 +1805,13 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
       rec.lastDeviceId = deviceId;
       rec.lastDeviceLabel = deviceLabel;
       saveVault(vault);
+      setDeviceCertCookie(req, res, {
+        uid: rec.uid,
+        role: 'user',
+        deviceId,
+        epoch: rec.trustEpoch,
+        approved: true,
+      });
       const sessionToken = issueSessionToken({
         uid: rec.uid,
         username: rec.username,
@@ -1808,6 +1823,7 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
         authenticated: true,
         role: 'user',
         sessionToken,
+        expiresInMs: SESSION_TTL_MS,
         user: {
           uid: rec.uid,
           username: rec.username,
@@ -1819,6 +1835,57 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
     }
 
     res.json({ authenticated: false, requiresDeviceOtp: true });
+  });
+
+  // Lightweight authenticated session & HttpOnly device-cert cookie refresh
+  app.post('/api/auth/refresh', requireVerifiedMediaSession, (req, res) => {
+    const authCtx = (req as Request & { nyxoAuth?: AuthenticatedContext }).nyxoAuth;
+    if (!authCtx) {
+      res.status(401).json({
+        error: 'الجلسة غير مفعلة أو الجهاز غير موثوق.',
+        requiresAuth: true,
+      });
+      return;
+    }
+
+    const rec = vault.users[authCtx.uid];
+    if (rec && rec.status === 'banned') {
+      clearDeviceCertCookie(req, res);
+      res.status(401).json({
+        error: 'هذا الحساب موقوف.',
+        requiresAuth: true,
+      });
+      return;
+    }
+
+    const cert = readDeviceCertCookie(req);
+    const epoch = rec?.trustEpoch ?? cert?.epoch ?? 1;
+    if (rec) {
+      rec.lastSeenAt = Date.now();
+      saveVault(vault);
+    }
+
+    setDeviceCertCookie(req, res, {
+      uid: authCtx.uid,
+      role: authCtx.role,
+      deviceId: authCtx.deviceId,
+      epoch,
+      approved: true,
+    });
+
+    const sessionToken = issueSessionToken({
+      uid: authCtx.uid,
+      username: authCtx.username,
+      role: authCtx.role,
+      deviceId: authCtx.deviceId,
+      epoch,
+    });
+
+    res.json({
+      ok: true,
+      sessionToken,
+      expiresInMs: SESSION_TTL_MS,
+    });
   });
 
   app.post('/api/auth/logout', (req, res) => {

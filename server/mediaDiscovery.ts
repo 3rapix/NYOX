@@ -3218,18 +3218,34 @@ async function resolveOkRuDirectStreams(params: {
   }
 }
 
+interface UpstreamProbeTracker {
+  respondedCount: number;
+  hadUpstreamError: boolean;
+  primaryArabicFailed?: boolean;
+}
+
 async function fetchMySeedArabicDirectStreams(params: {
   title: string;
   mediaType: MediaType;
   seasonNumber: number;
   episodeNumber: number;
   subtitleLabel: string;
+  tracker?: UpstreamProbeTracker;
 }): Promise<Array<WebSourceLink & { resolutionScore?: number }>> {
-  const { title, mediaType, seasonNumber, episodeNumber, subtitleLabel } = params;
+  const { title, mediaType, seasonNumber, episodeNumber, subtitleLabel, tracker } = params;
   const cleanTitle = title.replace(/\s*\(\d{4}\)\s*/g, '').trim();
   if (!cleanTitle) return [];
 
-  const origin = await getLiveMySeedOrigin();
+  let origin = 'https://m.myseed.tv';
+  try {
+    origin = await getLiveMySeedOrigin();
+  } catch {
+    if (tracker) {
+      tracker.hadUpstreamError = true;
+      tracker.primaryArabicFailed = true;
+    }
+    return [];
+  }
   const UA =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36';
   const baseHeaders = {
@@ -3238,15 +3254,38 @@ async function fetchMySeedArabicDirectStreams(params: {
   };
 
   const searchVariants = buildMySeedSearchVariants(cleanTitle, mediaType, seasonNumber);
-  const targetPageUrl = await resolveMySeedTargetEpisodeUrl(
-    searchVariants,
-    cleanTitle,
-    mediaType,
-    seasonNumber,
-    episodeNumber,
-    baseHeaders,
-    origin
-  );
+  let targetPageUrl: string | null = null;
+  try {
+    // Quick reachability check so upstream timeout/5xx is distinguished from missing catalog match
+    const probeHome = await fetch(`${origin}/`, {
+      signal: AbortSignal.timeout(4500),
+      headers: baseHeaders,
+    }).catch(() => null);
+    if (!probeHome || (!probeHome.ok && probeHome.status >= 500)) {
+      if (tracker) {
+        tracker.hadUpstreamError = true;
+        tracker.primaryArabicFailed = true;
+      }
+    } else if (tracker) {
+      tracker.respondedCount++;
+    }
+
+    targetPageUrl = await resolveMySeedTargetEpisodeUrl(
+      searchVariants,
+      cleanTitle,
+      mediaType,
+      seasonNumber,
+      episodeNumber,
+      baseHeaders,
+      origin
+    );
+  } catch {
+    if (tracker) {
+      tracker.hadUpstreamError = true;
+      tracker.primaryArabicFailed = true;
+    }
+    return [];
+  }
 
   if (!targetPageUrl) return [];
 
@@ -3258,13 +3297,24 @@ async function fetchMySeedArabicDirectStreams(params: {
       signal: AbortSignal.timeout(6500),
       headers: { 'User-Agent': UA, Referer: targetPageUrl },
     });
-    if (!watchRes.ok) return [];
+    if (!watchRes.ok) {
+      if (tracker && watchRes.status >= 500) {
+        tracker.hadUpstreamError = true;
+        tracker.primaryArabicFailed = true;
+      }
+      return [];
+    }
+    if (tracker) tracker.respondedCount++;
     cookies = (watchRes.headers.getSetCookie?.() || [])
       .map((c) => c.split(';')[0])
       .filter(Boolean)
       .join('; ');
     watchHtml = await watchRes.text();
   } catch {
+    if (tracker) {
+      tracker.hadUpstreamError = true;
+      tracker.primaryArabicFailed = true;
+    }
     return [];
   }
   const csrf = watchHtml.match(/csrf__token['":\s]+['"]([^'"]+)['"]/)?.[1] || '';
@@ -3591,8 +3641,9 @@ async function findArabicDailymotionHlsSources(params: {
   mediaType: MediaType;
   seasonNumber: number;
   episodeNumber: number;
+  tracker?: UpstreamProbeTracker;
 }): Promise<Array<WebSourceLink & { resolutionScore?: number }>> {
-  const { title, mediaType, seasonNumber, episodeNumber } = params;
+  const { title, mediaType, seasonNumber, episodeNumber, tracker } = params;
   const cleanTitle = title.replace(/\s*\(\d{4}\)\s*/g, '').trim();
   if (!cleanTitle) return [];
 
@@ -3630,7 +3681,11 @@ async function findArabicDailymotionHlsSources(params: {
           },
         }
       );
-      if (!res.ok) continue;
+      if (!res.ok) {
+        if (tracker && res.status >= 500) tracker.hadUpstreamError = true;
+        continue;
+      }
+      if (tracker) tracker.respondedCount++;
       const json = await res.json().catch(() => null);
       const list: any[] = Array.isArray(json?.list) ? json.list : [];
 
@@ -3663,7 +3718,7 @@ async function findArabicDailymotionHlsSources(params: {
       }
       if (scored.length > 0) break;
     } catch {
-      // continue to next query
+      if (tracker) tracker.hadUpstreamError = true;
     }
   }
 
@@ -6254,7 +6309,9 @@ async function fetchVidZeeDirectHlsStreams(params: {
     })
   );
 
-  const live = verifiedList.filter((x): x is NonNullable<typeof x> => Boolean(x));
+  const live = verifiedList
+    .filter((x): x is NonNullable<typeof x> => Boolean(x))
+    .sort((a, b) => (b.resolutionScore || 0) - (a.resolutionScore || 0));
   return live.map((item, idx) => ({
     title: idx === 0 ? `المصدر الأفضل · ${item.qualityLabel}` : `مصدر بديل · ${item.qualityLabel}`,
     url: buildStreamProxyUrl('hls', item.cleanUrl, item.referer),
@@ -6756,8 +6813,9 @@ async function findArabicArchiveOrgStreams(params: {
   mediaType: MediaType;
   episodeNumber: number;
   subtitleLabel: string;
+  tracker?: UpstreamProbeTracker;
 }): Promise<Array<WebSourceLink & { resolutionScore?: number }>> {
-  const { title, mediaType, episodeNumber, subtitleLabel } = params;
+  const { title, mediaType, episodeNumber, subtitleLabel, tracker } = params;
   const cleanTitle = title
     .replace(/\s*\(\d{4}\)\s*/g, ' ')
     .replace(/\b(?:مسلسل|فيلم|فلم|كرتون)\b/gi, ' ')
@@ -6812,6 +6870,11 @@ async function findArabicArchiveOrgStreams(params: {
   )}&fl[]=identifier,title&rows=10&output=json`;
 
   const searchJson = await fetchJsonSafe(searchUrl, 4500);
+  if (!searchJson) {
+    if (tracker) tracker.hadUpstreamError = true;
+    return [];
+  }
+  if (tracker) tracker.respondedCount++;
   const docs: any[] = Array.isArray(searchJson?.response?.docs) ? searchJson.response.docs : [];
   const matchingDocs = docs
     .filter((d) => {
@@ -6909,7 +6972,7 @@ async function findArabicArchiveOrgStreams(params: {
   return [];
 }
 
-function mergeVerifiedDirectStreams(
+export function mergeVerifiedDirectStreams(
   streams: Array<WebSourceLink & { resolutionScore?: number; langScore?: number; isHevcOnly?: boolean }>
 ): WebSourceLink[] {
   if (streams.length === 0) return [];
@@ -6925,19 +6988,20 @@ function mergeVerifiedDirectStreams(
   if (deduped.length === 0) return [];
 
   deduped.sort((a, b) => {
-    // Original / undetermined language streams ALWAYS beat English dub fallbacks
+    // Highest known resolution ALWAYS ranks first so 1080p/720p are never placed below 480p
+    const resDiff = (b.resolutionScore || 0) - (a.resolutionScore || 0);
+    if (resDiff !== 0) return resDiff;
+    // Original / undetermined language streams beat English dub fallbacks at equal resolution
     const origA = (a.langScore ?? 10) >= 0 ? 1 : 0;
     const origB = (b.langScore ?? 10) >= 0 ? 1 : 0;
     if (origB !== origA) return origB - origA;
-    const cleanLangA = (a.langScore ?? 10) <= 2 ? 0 : 1;
-    const cleanLangB = (b.langScore ?? 10) <= 2 ? 0 : 1;
-    if (cleanLangB !== cleanLangA) return cleanLangB - cleanLangA;
-    // Universally browser-playable H.264 streams ALWAYS beat HEVC-only streams
+    // Universally browser-playable H.264 streams beat HEVC-only streams
     const hevcA = a.isHevcOnly ? 1 : 0;
     const hevcB = b.isHevcOnly ? 1 : 0;
     if (hevcA !== hevcB) return hevcA - hevcB;
-    const resDiff = (b.resolutionScore || 0) - (a.resolutionScore || 0);
-    if (resDiff !== 0) return resDiff;
+    const cleanLangA = (a.langScore ?? 10) <= 2 ? 0 : 1;
+    const cleanLangB = (b.langScore ?? 10) <= 2 ? 0 : 1;
+    if (cleanLangB !== cleanLangA) return cleanLangB - cleanLangA;
     const aIsHls = a.url.startsWith('/api/stream/hls') ? 1 : 0;
     const bIsHls = b.url.startsWith('/api/stream/hls') ? 1 : 0;
     if (bIsHls !== aIsHls) return bIsHls - aIsHls;
@@ -6950,19 +7014,19 @@ function mergeVerifiedDirectStreams(
     return {
       ...item,
       isBackup: idx > 0,
-      title: isDubFallback
-        ? `دبلجة إنجليزية · ${qualPart}`
-        : idx === 0
-        ? `المصدر الأفضل · ${qualPart}`
-        : `مصدر بديل ${idx} · ${qualPart}`,
+      title:
+        idx === 0
+          ? isDubFallback
+            ? `المصدر الأفضل · ${qualPart} (دبلجة إنجليزية)`
+            : `المصدر الأفضل · ${qualPart}`
+          : isDubFallback
+          ? `مصدر بديل ${idx} · ${qualPart} (دبلجة إنجليزية)`
+          : `مصدر بديل ${idx} · ${qualPart}`,
     };
   });
 }
 
-const sourcesResponseCache = new Map<string, { value: WebSourceLink[]; expiresAt: number }>();
-const sourcesInFlight = new Map<string, Promise<WebSourceLink[]>>();
-
-export async function findWatchSourcesForEpisode(params: {
+export interface FindWatchSourcesParams {
   title: string;
   mediaType: MediaType;
   imdbId: string;
@@ -6976,34 +7040,180 @@ export async function findWatchSourcesForEpisode(params: {
   preferredLang?: string;
   isArabicOrigin?: boolean;
   originalLanguage?: string;
-}): Promise<WebSourceLink[]> {
+}
+
+export interface WatchSourcesResult {
+  sources: WebSourceLink[];
+  upstreamFailed: boolean;
+  fromCache?: boolean;
+}
+
+const sourcesResponseCache = new Map<string, { value: WebSourceLink[]; expiresAt: number }>();
+const lastGoodSourcesByTitle = new Map<string, { sources: WebSourceLink[]; updatedAt: number }>();
+const sourcesInFlight = new Map<string, Promise<WatchSourcesResult>>();
+
+export function buildTitleSourcesCacheKey(params: {
+  title: string;
+  mediaType: MediaType;
+  imdbId?: string;
+  tmdbId?: string;
+  externalId?: string;
+  anilistId?: number;
+  anilistEpisode?: number;
+  seasonNumber: number;
+  episodeNumber: number;
+}): string {
+  const ext = (params.externalId || '').trim();
+  const rawImdb = (params.imdbId || (/^tt\d+$/i.test(ext) ? ext : '')).trim().toLowerCase();
+  const rawTmdb = (params.tmdbId || (/^tmdb_\d+$/i.test(ext) ? ext.replace(/^tmdb_/i, '') : '')).trim();
+  const rawAnilist =
+    params.anilistId ||
+    (/^anilist_\d+$/i.test(ext) ? parseInt(ext.replace(/^anilist_/i, ''), 10) : 0);
+  const titleId =
+    rawImdb ||
+    (rawTmdb ? `tmdb_${rawTmdb}` : '') ||
+    (rawAnilist ? `anilist_${rawAnilist}` : '') ||
+    ext.toLowerCase() ||
+    normalizeArabicText(params.title || '') ||
+    params.title.trim().toLowerCase();
+  const epScope =
+    params.mediaType === 'movie'
+      ? 'movie'
+      : `${params.mediaType}:s${params.seasonNumber}:e${params.anilistEpisode || params.episodeNumber}`;
+  return `${titleId}::${epScope}`;
+}
+
+function reallowProxyStreamUrls(sources: WebSourceLink[]): void {
+  for (const s of sources) {
+    if (!s.url || !s.url.startsWith('/api/stream/')) continue;
+    try {
+      const parsed = new URL(s.url, 'http://localhost');
+      const target = parsed.searchParams.get('url');
+      if (target) registerAllowedStreamUrl(target);
+    } catch {
+      // ignore malformed URL
+    }
+  }
+}
+
+export function clearTitleSourcesCacheForTest(): void {
+  sourcesResponseCache.clear();
+  lastGoodSourcesByTitle.clear();
+  sourcesInFlight.clear();
+}
+
+export async function findWatchSourcesWithStatus(
+  params: FindWatchSourcesParams,
+  options?: {
+    retryBackoffMs?: number;
+    fetcher?: (p: FindWatchSourcesParams) => Promise<{ sources: WebSourceLink[]; upstreamFailed: boolean }>;
+    bypassShortCache?: boolean;
+  }
+): Promise<WatchSourcesResult> {
+  const titleKey = buildTitleSourcesCacheKey(params);
   const cacheKey = [
+    titleKey,
     params.imdbId || '',
     params.tmdbId || '',
     params.externalId || '',
     params.anilistId || '',
     params.anilistEpisode || '',
-    params.title.trim().toLowerCase(),
-    params.mediaType,
-    params.seasonNumber,
-    params.episodeNumber,
     params.subtitleLanguage,
   ].join('::');
 
-  const cached = sourcesResponseCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.value;
-  }
-  const existingFlight = sourcesInFlight.get(cacheKey);
-  if (existingFlight) {
-    return existingFlight;
+  const isCustomRunner = Boolean(options?.fetcher);
+  if (!isCustomRunner && !options?.bypassShortCache) {
+    const cached = sourcesResponseCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now() && cached.value.length > 0) {
+      reallowProxyStreamUrls(cached.value);
+      return { sources: cached.value, upstreamFailed: false, fromCache: true };
+    }
+    const existingFlight = sourcesInFlight.get(cacheKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
   }
 
-  const workPromise = _findWatchSourcesForEpisodeImpl(params).then((res) => {
-    const ttl = res.length > 0 ? 4 * 60_000 : 45_000;
-    setBoundedMap(sourcesResponseCache, cacheKey, { value: res, expiresAt: Date.now() + ttl }, 350);
-    return res;
-  });
+  const runLiveAttempt =
+    options?.fetcher || ((p: FindWatchSourcesParams) => _findWatchSourcesForEpisodeWithMeta(p));
+  const backoffMs = options?.retryBackoffMs ?? 600;
+
+  const execute = async (): Promise<WatchSourcesResult> => {
+    let attemptResult: { sources: WebSourceLink[]; upstreamFailed: boolean };
+    try {
+      attemptResult = await runLiveAttempt(params);
+    } catch {
+      attemptResult = { sources: [], upstreamFailed: true };
+    }
+
+    // Retry once after short backoff whenever the live attempt yields zero sources
+    if (attemptResult.sources.length === 0) {
+      if (backoffMs > 0) {
+        await new Promise((r) => setTimeout(r, backoffMs));
+      }
+      try {
+        const retryResult = await runLiveAttempt(params);
+        if (retryResult.sources.length > 0) {
+          attemptResult = retryResult;
+        } else {
+          attemptResult = {
+            sources: [],
+            upstreamFailed: attemptResult.upstreamFailed || retryResult.upstreamFailed,
+          };
+        }
+      } catch {
+        attemptResult = { sources: [], upstreamFailed: true };
+      }
+    }
+
+    const lastGood = lastGoodSourcesByTitle.get(titleKey);
+    const fresh = attemptResult.sources;
+
+    if (fresh.length > 0) {
+      // If upstream returned fewer sources than last known good list for this title, preserve last-good list
+      if (lastGood && fresh.length < lastGood.sources.length) {
+        reallowProxyStreamUrls(lastGood.sources);
+        if (!isCustomRunner) {
+          setBoundedMap(
+            sourcesResponseCache,
+            cacheKey,
+            { value: lastGood.sources, expiresAt: Date.now() + 4 * 60_000 },
+            350
+          );
+        }
+        return { sources: lastGood.sources, upstreamFailed: false, fromCache: true };
+      }
+
+      setBoundedMap(lastGoodSourcesByTitle, titleKey, { sources: fresh, updatedAt: Date.now() }, 500);
+      if (!isCustomRunner) {
+        setBoundedMap(
+          sourcesResponseCache,
+          cacheKey,
+          { value: fresh, expiresAt: Date.now() + 4 * 60_000 },
+          350
+        );
+      }
+      return { sources: fresh, upstreamFailed: false, fromCache: false };
+    }
+
+    // Transient zero / upstream failure fallback to last known good sources for this title ID
+    if (lastGood && lastGood.sources.length > 0) {
+      reallowProxyStreamUrls(lastGood.sources);
+      return { sources: lastGood.sources, upstreamFailed: false, fromCache: true };
+    }
+
+    return {
+      sources: [],
+      upstreamFailed: attemptResult.upstreamFailed,
+      fromCache: false,
+    };
+  };
+
+  if (isCustomRunner) {
+    return execute();
+  }
+
+  const workPromise = execute();
   sourcesInFlight.set(cacheKey, workPromise);
   try {
     return await workPromise;
@@ -7012,21 +7222,14 @@ export async function findWatchSourcesForEpisode(params: {
   }
 }
 
-async function _findWatchSourcesForEpisodeImpl(params: {
-  title: string;
-  mediaType: MediaType;
-  imdbId: string;
-  tmdbId?: string;
-  externalId?: string;
-  anilistId?: number;
-  anilistEpisode?: number;
-  seasonNumber: number;
-  episodeNumber: number;
-  subtitleLanguage: string;
-  preferredLang?: string;
-  isArabicOrigin?: boolean;
-  originalLanguage?: string;
-}): Promise<WebSourceLink[]> {
+export async function findWatchSourcesForEpisode(params: FindWatchSourcesParams): Promise<WebSourceLink[]> {
+  const result = await findWatchSourcesWithStatus(params);
+  return result.sources;
+}
+
+async function _findWatchSourcesForEpisodeWithMeta(
+  params: FindWatchSourcesParams
+): Promise<{ sources: WebSourceLink[]; upstreamFailed: boolean }> {
   const {
     title,
     mediaType,
@@ -7102,27 +7305,42 @@ async function _findWatchSourcesForEpisodeImpl(params: {
       });
 
   if (isArabic) {
-    const [mySeedStreams, dailymotionStreams, archiveStreams] = await Promise.all([
+    const tracker: UpstreamProbeTracker = { respondedCount: 0, hadUpstreamError: false };
+    const [mySeedRes, dmRes, archiveRes] = await Promise.allSettled([
       fetchMySeedArabicDirectStreams({
         title,
         mediaType,
         seasonNumber,
         episodeNumber,
         subtitleLabel: subtitleLanguage,
+        tracker,
       }),
       findArabicDailymotionHlsSources({
         title,
         mediaType,
         seasonNumber,
         episodeNumber,
+        tracker,
       }),
       findArabicArchiveOrgStreams({
         title,
         mediaType,
         episodeNumber,
         subtitleLabel: subtitleLanguage,
+        tracker,
       }),
     ]);
+
+    const mySeedStreams = mySeedRes.status === 'fulfilled' ? mySeedRes.value : [];
+    const dailymotionStreams = dmRes.status === 'fulfilled' ? dmRes.value : [];
+    const archiveStreams = archiveRes.status === 'fulfilled' ? archiveRes.value : [];
+    if (
+      mySeedRes.status === 'rejected' ||
+      dmRes.status === 'rejected' ||
+      archiveRes.status === 'rejected'
+    ) {
+      tracker.hadUpstreamError = true;
+    }
 
     const arabicCombined = mergeVerifiedDirectStreams([
       ...mySeedStreams,
@@ -7130,13 +7348,13 @@ async function _findWatchSourcesForEpisodeImpl(params: {
       ...archiveStreams,
     ]);
     if (arabicCombined.length > 0) {
-      return arabicCombined;
+      return { sources: arabicCombined, upstreamFailed: false };
     }
 
     // Only try VidZee / VidNest TMDB direct stream for Arabic movies if Arabic CDNs returned nothing AND work has a verified TMDB ID
     const fallbackId = tmdbId || imdbId;
     if (fallbackId && mediaType === 'movie') {
-      const [vzArabic, vnArabic] = await Promise.all([
+      const [vzRes, vnRes] = await Promise.allSettled([
         fetchVidZeeDirectHlsStreams({
           id: fallbackId,
           mediaType,
@@ -7156,16 +7374,30 @@ async function _findWatchSourcesForEpisodeImpl(params: {
             })
           : Promise.resolve([]),
       ]);
-      return mergeVerifiedDirectStreams([...vzArabic, ...vnArabic]);
+      const vzArabic = vzRes.status === 'fulfilled' ? vzRes.value : [];
+      const vnArabic = vnRes.status === 'fulfilled' ? vnRes.value : [];
+      if (vzRes.status === 'rejected' || vnRes.status === 'rejected') {
+        tracker.hadUpstreamError = true;
+      }
+      const fallbackCombined = mergeVerifiedDirectStreams([...vzArabic, ...vnArabic]);
+      if (fallbackCombined.length > 0) {
+        return { sources: fallbackCombined, upstreamFailed: false };
+      }
     }
-    return [];
+
+    const upstreamFailed = Boolean(
+      tracker.primaryArabicFailed || (tracker.hadUpstreamError && tracker.respondedCount === 0)
+    );
+    return { sources: [], upstreamFailed };
   }
 
   // Foreign movies, TV series, anime, cartoon: 100% direct verified HLS/MP4 (ZERO sandbox-blocked iframes)
   const primaryId = tmdbId || imdbId;
-  if (!primaryId && !resolvedAnilistId) return [];
+  if (!primaryId && !resolvedAnilistId) {
+    return { sources: [], upstreamFailed: false };
+  }
 
-  const [vzPrimary, vnPrimary, twoEmbedPrimary] = await Promise.all([
+  const [vzRes, vnRes, twoEmbedRes] = await Promise.allSettled([
     primaryId
       ? fetchVidZeeDirectHlsStreams({
           id: primaryId,
@@ -7198,6 +7430,14 @@ async function _findWatchSourcesForEpisodeImpl(params: {
       : Promise.resolve([]),
   ]);
 
+  const vzPrimary = vzRes.status === 'fulfilled' ? vzRes.value : [];
+  const vnPrimary = vnRes.status === 'fulfilled' ? vnRes.value : [];
+  const twoEmbedPrimary = twoEmbedRes.status === 'fulfilled' ? twoEmbedRes.value : [];
+  const hadRejections =
+    vzRes.status === 'rejected' ||
+    vnRes.status === 'rejected' ||
+    twoEmbedRes.status === 'rejected';
+
   let directStreams = mergeVerifiedDirectStreams([
     ...vnPrimary,
     ...vzPrimary,
@@ -7205,7 +7445,7 @@ async function _findWatchSourcesForEpisodeImpl(params: {
   ]);
 
   if (directStreams.length === 0 && tmdbId && imdbId && tmdbId !== imdbId) {
-    const [vzImdb, twoEmbedImdb] = await Promise.all([
+    const [vzImdbRes, twoEmbedImdbRes] = await Promise.allSettled([
       fetchVidZeeDirectHlsStreams({
         id: imdbId,
         mediaType,
@@ -7223,10 +7463,15 @@ async function _findWatchSourcesForEpisodeImpl(params: {
         expectedOrigLang,
       }),
     ]);
+    const vzImdb = vzImdbRes.status === 'fulfilled' ? vzImdbRes.value : [];
+    const twoEmbedImdb = twoEmbedImdbRes.status === 'fulfilled' ? twoEmbedImdbRes.value : [];
     directStreams = mergeVerifiedDirectStreams([...vzImdb, ...twoEmbedImdb]);
   }
 
-  return directStreams;
+  return {
+    sources: directStreams,
+    upstreamFailed: directStreams.length === 0 && hadRejections,
+  };
 }
 
 function matchesPreferredSubtitleLang(trackLang: string, preferredLang: string): boolean {

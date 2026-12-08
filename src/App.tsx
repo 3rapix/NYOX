@@ -23,7 +23,9 @@ import {
   clearApiSessionToken,
   getDeviceLabel,
   getOrCreateDeviceId,
+  refreshActiveSession,
   setApiSessionToken,
+  useSessionStatus,
 } from './lib/apiClient';
 import {
   appendRemainingSeasonsToLibrary,
@@ -135,7 +137,11 @@ export default function App() {
   const [pendingImport, setPendingImport] = useState<{ url: string; title: string } | null>(null);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [signOutConfirmOpen, setSignOutConfirmOpen] = useState(false);
+  const [deleteConfirmItem, setDeleteConfirmItem] = useState<LibraryMedia | null>(null);
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
+  const sessionStatus = useSessionStatus();
+  const [isReauthenticatingSession, setIsReauthenticatingSession] = useState(false);
+  const [reauthError, setReauthError] = useState('');
 
   // Keep <html lang dir> synchronized
   useEffect(() => {
@@ -164,6 +170,103 @@ export default function App() {
     }
     setWelcomeSeen(false);
   }, []);
+
+  const bootstrapServerSession = useCallback(
+    async (
+      firebaseUser: User,
+      options?: { preserveOnNetworkError?: boolean }
+    ): Promise<boolean> => {
+      try {
+        const { user: freshUser, idToken } = await refreshFirebaseUserAndToken(firebaseUser);
+        setUser(freshUser);
+        const res = await apiFetch('/api/auth/session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            idToken,
+            deviceId: getOrCreateDeviceId(),
+            deviceLabel: getDeviceLabel(),
+          }),
+        });
+        const data = await res.json().catch(() => null);
+
+        if (res.ok && data?.authenticated && typeof data.sessionToken === 'string') {
+          setApiSessionToken(
+            data.sessionToken,
+            typeof data.expiresInMs === 'number' ? data.expiresInMs : undefined
+          );
+          const resolvedRole: 'user' | 'admin' = data.role === 'admin' ? 'admin' : 'user';
+          const resolvedUsername =
+            data.user?.username ||
+            freshUser.displayName ||
+            (resolvedRole === 'admin' ? 'ADMIN' : 'User');
+          setVerifiedSession({
+            uid: freshUser.uid,
+            role: resolvedRole,
+            username: resolvedUsername,
+          });
+          setAuthNotice('');
+          setReauthError('');
+          upsertUserProfile(freshUser, '', '', resolvedRole === 'admin').catch(() => {});
+          setAuthReady(true);
+          return true;
+        }
+
+        if (options?.preserveOnNetworkError && !res.ok && !data) {
+          setReauthError(
+            t(
+              lang,
+              'تعذر الاتصال بالخادم لتجديد الجلسة. حاول مرة أخرى.',
+              'Could not reach the server to restore your session. Please try again.'
+            )
+          );
+          return false;
+        }
+
+        clearApiSessionToken();
+        setVerifiedSession(null);
+
+        if (data?.banned) {
+          setAuthNotice(
+            t(
+              lang,
+              'هذا الحساب موقوف من قِبل الإدارة.',
+              'This account has been suspended by the Admin.'
+            )
+          );
+          await signOutUser().catch(() => {});
+          setAuthReady(true);
+          return false;
+        }
+
+        if (data?.requiresAdminPin) {
+          setAuthInitialMode('admin');
+          setAuthNotice('');
+        } else {
+          setAuthInitialMode('returning');
+          setAuthNotice('');
+        }
+        return false;
+      } catch {
+        if (options?.preserveOnNetworkError) {
+          setReauthError(
+            t(
+              lang,
+              'تعذر الاتصال بالخادم لتجديد الجلسة. حاول مرة أخرى.',
+              'Could not reach the server to restore your session. Please try again.'
+            )
+          );
+          return false;
+        }
+        clearApiSessionToken();
+        setVerifiedSession(null);
+        return false;
+      } finally {
+        setAuthReady(true);
+      }
+    },
+    [lang]
+  );
 
   // Auth listener + Strict Server Session / Device Verification Handshake
   useEffect(() => {
@@ -196,73 +299,39 @@ export default function App() {
       }
 
       initialCheckDone = true;
-
-      try {
-        const { user: freshUser, idToken } = await refreshFirebaseUserAndToken(firebaseUser);
-        setUser(freshUser);
-        const res = await apiFetch('/api/auth/session', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            idToken,
-            deviceId: getOrCreateDeviceId(),
-            deviceLabel: getDeviceLabel(),
-          }),
-        });
-        const data = await res.json().catch(() => null);
-
-        if (res.ok && data?.authenticated && typeof data.sessionToken === 'string') {
-          setApiSessionToken(data.sessionToken);
-          const resolvedRole: 'user' | 'admin' = data.role === 'admin' ? 'admin' : 'user';
-          const resolvedUsername =
-            data.user?.username ||
-            freshUser.displayName ||
-            (resolvedRole === 'admin' ? 'ADMIN' : 'User');
-          setVerifiedSession({
-            uid: freshUser.uid,
-            role: resolvedRole,
-            username: resolvedUsername,
-          });
-          setAuthNotice('');
-          upsertUserProfile(freshUser, '', '', resolvedRole === 'admin').catch(() => {});
-          setAuthReady(true);
-          return;
-        }
-
-        clearApiSessionToken();
-        setVerifiedSession(null);
-
-        if (data?.banned) {
-          setAuthNotice(
-            t(
-              lang,
-              'هذا الحساب موقوف من قِبل الإدارة.',
-              'This account has been suspended by the Admin.'
-            )
-          );
-          await signOutUser().catch(() => {});
-          setAuthReady(true);
-          return;
-        }
-
-        if (data?.requiresAdminPin) {
-          setAuthInitialMode('admin');
-          setAuthNotice('');
-        } else {
-          setAuthInitialMode('returning');
-          setAuthNotice('');
-        }
-      } catch {
-        clearApiSessionToken();
-        setVerifiedSession(null);
-      } finally {
-        setAuthReady(true);
-      }
+      await bootstrapServerSession(firebaseUser);
     });
 
     return () => unsub();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Proactively refresh the HttpOnly device-cert cookie & session token every 10 minutes
+  useEffect(() => {
+    if (!verifiedSession || sessionStatus !== 'active') return;
+    const PROACTIVE_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+    const timer = window.setInterval(() => {
+      void refreshActiveSession({ force: true });
+    }, PROACTIVE_REFRESH_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [verifiedSession, sessionStatus]);
+
+  const handleReauthenticateSession = useCallback(async (): Promise<boolean> => {
+    const activeFbUser = auth.currentUser || user;
+    if (!activeFbUser) {
+      clearApiSessionToken();
+      setVerifiedSession(null);
+      setAuthInitialMode('returning');
+      return false;
+    }
+    setIsReauthenticatingSession(true);
+    setReauthError('');
+    try {
+      return await bootstrapServerSession(activeFbUser, { preserveOnNetworkError: true });
+    } finally {
+      setIsReauthenticatingSession(false);
+    }
+  }, [user, bootstrapServerSession]);
 
   const handleAuthenticated = useCallback(
     (payload: { user: User; role: 'user' | 'admin'; sessionToken: string }) => {
@@ -275,6 +344,7 @@ export default function App() {
       });
       setLibraryError(null);
       setAuthNotice('');
+      setReauthError('');
       setAuthReady(true);
       void refreshFirebaseUserAndToken(payload.user)
         .then(({ user: freshUser }) => {
@@ -1036,6 +1106,9 @@ export default function App() {
             lang={lang}
             userId={user.uid}
             username={displayUsername}
+            onReauthenticateSession={handleReauthenticateSession}
+            isReauthenticatingSession={isReauthenticatingSession}
+            reauthError={reauthError}
             onBackToShow={() => {
               setSelectedMediaId(selectedMedia.id);
               setWatchingTarget(null);
@@ -1509,9 +1582,9 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
-              const id = contextMenu.item.id;
+              const targetItem = contextMenu.item;
               setContextMenu(null);
-              handleDeleteMedia(id);
+              setDeleteConfirmItem(targetItem);
             }}
             className="flex w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-start text-xs font-medium text-red-300 transition hover:bg-red-500/15 hover:text-red-200"
           >
@@ -1539,6 +1612,55 @@ export default function App() {
         onAttachToEpisode={handleAttachImportedStream}
         onCreateNewCard={handleCreateNewCardFromImport}
       />
+
+      {deleteConfirmItem && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-media-dialog-title"
+          onClick={() => setDeleteConfirmItem(null)}
+        >
+          <div
+            className="w-full max-w-sm rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3
+              id="delete-media-dialog-title"
+              className="text-base font-bold text-[color:var(--nyxo-text)]"
+            >
+              {t(lang, 'حذف من المكتبة؟', 'Remove from Library?')}
+            </h3>
+            <p className="mt-2 text-xs leading-relaxed text-[color:var(--nyxo-text-muted)]">
+              {t(
+                lang,
+                `هل تريد حذف «${deleteConfirmItem.title}» من مكتبتك؟`,
+                `Remove "${deleteConfirmItem.title}" from your library?`
+              )}
+            </p>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmItem(null)}
+                className="min-h-[38px] rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface-2)] px-4 py-2 text-xs font-semibold text-[color:var(--nyxo-text-muted)] transition hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)]"
+              >
+                {t(lang, 'إلغاء', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const targetId = deleteConfirmItem.id;
+                  setDeleteConfirmItem(null);
+                  void handleDeleteMedia(targetId);
+                }}
+                className="min-h-[38px] rounded-[var(--nyxo-radius-control)] bg-red-500 px-4 py-2 text-xs font-bold text-white transition hover:bg-red-400"
+              >
+                {t(lang, 'تأكيد الحذف', 'Confirm Remove')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {signOutConfirmOpen && (
         <div
@@ -1581,6 +1703,54 @@ export default function App() {
                 className="min-h-[38px] rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-4 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)]"
               >
                 {t(lang, 'تسجيل الخروج', 'Sign out')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {sessionStatus === 'expired' && !(selectedMedia && watchingTarget && !isLoadingSeasons) && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="session-expired-dialog-title"
+        >
+          <div className="w-full max-w-sm rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-6 text-center shadow-2xl">
+            <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full border border-red-500/35 bg-red-950/35 text-red-200">
+              <AlertCircle className="h-6 w-6" />
+            </div>
+            <h3
+              id="session-expired-dialog-title"
+              className="text-base font-bold text-[color:var(--nyxo-text)]"
+            >
+              {t(lang, 'انتهت صلاحية الجلسة', 'Your session ended')}
+            </h3>
+            <p className="mt-2 text-xs leading-relaxed text-[color:var(--nyxo-text-muted)]">
+              {t(
+                lang,
+                'انتهت جلستك الحالية. سجّل الدخول مجدداً للمتابعة.',
+                'Your current session expired. Sign in again to continue.'
+              )}
+            </p>
+            {reauthError && (
+              <p className="mt-2 text-xs text-red-300">{reauthError}</p>
+            )}
+            <div className="mt-5 flex justify-center">
+              <button
+                type="button"
+                disabled={isReauthenticatingSession}
+                onClick={() => {
+                  void handleReauthenticateSession();
+                }}
+                className="inline-flex min-h-[40px] items-center justify-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-6 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isReauthenticatingSession ? 'animate-spin' : ''}`} />
+                <span>
+                  {isReauthenticatingSession
+                    ? t(lang, 'جاري تجديد الجلسة...', 'Signing in...')
+                    : t(lang, 'تسجيل الدخول مجدداً', 'Sign in again')}
+                </span>
               </button>
             </div>
           </div>

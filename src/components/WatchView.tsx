@@ -16,11 +16,19 @@ import type {
   SubtitleTrackOption,
   WebSourceLink,
 } from '../types/media';
-import { apiFetch, getDeviceLabel, getOrCreateDeviceId, reportTelemetryEvent } from '../lib/apiClient';
+import {
+  apiFetch,
+  getDeviceLabel,
+  getOrCreateDeviceId,
+  isSessionExpired,
+  refreshActiveSession,
+  reportTelemetryEvent,
+  useSessionStatus,
+} from '../lib/apiClient';
 import { logSilentActivity, updateCurrentWatching } from '../lib/firebase';
 import { formatPlaybackTime, normalizeVideoSource } from '../lib/formatTime';
-import { t, toFriendlyErrorMessage, type AppLang } from '../lib/i18n';
-import { NyxoPlayer } from './NyxoPlayer';
+import { t, type AppLang } from '../lib/i18n';
+import { NyxoPlayer, type SourceErrorKind } from './NyxoPlayer';
 
 const LEGACY_BLOCKED_EMBED_RE =
   /youtube\.com|youtu\.be|nontongo\.win|smashystream\.com|vidrock\.net|mapple\.fun|vidfast\.vc|vidsrc\.to|111movies\.com|vidsrc\.me|autoembed\.co|autoembed\.me|vidfast\.pro|vidsrc\.su|vidnest\.fun|2embed\.cc|vidsrc\.wtf|cinemaos\.tech|vidsrc\.ru|vidlink\.pro|vaplayer\.ru/i;
@@ -34,6 +42,9 @@ interface WatchViewProps {
   lang: AppLang;
   userId?: string;
   username?: string;
+  isReauthenticatingSession?: boolean;
+  reauthError?: string;
+  onReauthenticateSession?: () => Promise<boolean>;
   onBackToShow: () => void;
   onBackToLibrary: () => void;
   onSaveProgress: (
@@ -60,20 +71,28 @@ export function WatchView({
   lang,
   userId,
   username,
+  isReauthenticatingSession = false,
+  reauthError = '',
+  onReauthenticateSession,
   onBackToShow,
   onBackToLibrary,
   onSaveProgress,
   onSaveEpisodeSource,
 }: WatchViewProps) {
+  const sessionStatus = useSessionStatus();
+  const prevSessionStatusRef = useRef(sessionStatus);
   const [activeSeasonNum, setActiveSeasonNum] = useState(initialSeasonNumber || 1);
   const [activeEpisodeNum, setActiveEpisodeNum] = useState(initialEpisodeNumber || 1);
 
   const [isSearchingSources, setIsSearchingSources] = useState(false);
-  const [sourceFetchError, setSourceFetchError] = useState('');
+  const [sourceErrorKind, setSourceErrorKind] = useState<SourceErrorKind>('none');
+  const [unairedAirDate, setUnairedAirDate] = useState('');
+  const [sourceRetryNonce, setSourceRetryNonce] = useState(0);
   const [webSources, setWebSources] = useState<WebSourceLink[]>([]);
   const [availableSubtitles, setAvailableSubtitles] = useState<SubtitleTrackOption[]>([]);
   const [manualPickedUrl, setManualPickedUrl] = useState<string | null>(null);
   const [resyncedSubUrl, setResyncedSubUrl] = useState<string | null>(null);
+  const [isChangingSubLang, setIsChangingSubLang] = useState(false);
   const [isResyncingSubtitles, setIsResyncingSubtitles] = useState(false);
   const [preferredSubLang, setPreferredSubLang] = useState('ar');
   const triedSubUrlsRef = useRef<Set<string>>(new Set());
@@ -158,6 +177,20 @@ export function WatchView({
     });
   }, [media.id, media.title, media.mediaType, media.year, currentSeason?.seasonNumber, currentEpisode?.number, userId, username]);
 
+  // Auto-re-fetch sources when session is restored after expiring before sources loaded
+  useEffect(() => {
+    const prev = prevSessionStatusRef.current;
+    prevSessionStatusRef.current = sessionStatus;
+    if (
+      sessionStatus === 'active' &&
+      prev === 'expired' &&
+      sourceErrorKind === 'session_expired' &&
+      webSources.length === 0
+    ) {
+      setSourceRetryNonce((n) => n + 1);
+    }
+  }, [sessionStatus, sourceErrorKind, webSources.length]);
+
   // Auto-discover & probe verified working servers + verified automatic subtitles for this episode
   useEffect(() => {
     if (!currentEpisode) return;
@@ -165,9 +198,21 @@ export function WatchView({
 
     const loadSourcesAndSubtitles = async () => {
       setIsSearchingSources(true);
-      setSourceFetchError('');
+      setSourceErrorKind('none');
+      setUnairedAirDate('');
       setWebSources([]);
       try {
+        const refreshOutcome = await refreshActiveSession({ force: true });
+        if (cancelled) return;
+        if (refreshOutcome === 'expired') {
+          setSourceErrorKind('session_expired');
+          return;
+        }
+        if (refreshOutcome === 'network_error') {
+          setSourceErrorKind('network_or_upstream');
+          return;
+        }
+
         const [srcRes, subRes] = await Promise.all([
           apiFetch('/api/media/find-sources', {
             method: 'POST',
@@ -190,12 +235,11 @@ export function WatchView({
             }),
           }).then(async (r) => {
             const payload = await r.json().catch(() => ({}));
+            if (r.status === 401 || payload?.sessionExpired || payload?.requiresAuth) {
+              throw new Error('__SESSION_EXPIRED__');
+            }
             if (!r.ok) {
-              throw new Error(
-                typeof payload?.error === 'string'
-                  ? payload.error
-                  : t(lang, 'تعذر التحقق من توفر السيرفرات حالياً.', 'Could not verify stream servers.')
-              );
+              throw new Error('__NETWORK_OR_UPSTREAM__');
             }
             return payload;
           }),
@@ -224,20 +268,14 @@ export function WatchView({
             epAir && /^\d{4}-\d{2}-\d{2}$/.test(epAir) && epAir > todayIso
           );
           if (fetchedSources.length === 0) {
-            const msg = isFutureEp
-              ? t(
-                  lang,
-                  `هذه الحلقة لم تُعرض رسمياً بعد (موعد العرض المتوقع: ${epAir}).`,
-                  `This episode has not aired yet (Expected air date: ${epAir}).`
-                )
-              : !isArabicOrigin
-              ? t(
-                  lang,
-                  'لم يعثر الفحص المباشر على سيرفر شغال حالياً لهذا العمل.',
-                  'No working stream server found right now for this episode.'
-                )
-              : '';
-            if (msg) setSourceFetchError(msg);
+            if (srcRes?.upstreamFailed) {
+              setSourceErrorKind('network_or_upstream');
+            } else if (isFutureEp && epAir) {
+              setUnairedAirDate(epAir);
+              setSourceErrorKind('unaired');
+            } else {
+              setSourceErrorKind('no_sources');
+            }
             if (!isFutureEp) {
               const errMeta = `${media.title} S${streamSeasonNumber}E${streamEpisodeNumber}`;
               void reportTelemetryEvent({
@@ -255,6 +293,8 @@ export function WatchView({
                 });
               }
             }
+          } else {
+            setSourceErrorKind('none');
           }
           if (Array.isArray(subRes?.subtitles)) {
             setAvailableSubtitles(subRes.subtitles);
@@ -265,20 +305,16 @@ export function WatchView({
       } catch (err) {
         if (!cancelled) {
           setWebSources([]);
-          const rawErr = err instanceof Error ? err.message : '';
-          setSourceFetchError(
-            toFriendlyErrorMessage(
-              err,
-              lang,
-              'مفيش سيرفرات شغالة دلوقتي، جرّب تاني.',
-              'No working stream servers right now, please retry.'
-            )
-          );
-          void reportTelemetryEvent({
-            eventType: 'source_error',
-            summary: `Stream discovery error: ${media.title} S${streamSeasonNumber}E${streamEpisodeNumber}`,
-            detail: rawErr || undefined,
-          });
+          const tag = err instanceof Error ? err.message : '';
+          if (tag === '__SESSION_EXPIRED__' || isSessionExpired()) {
+            setSourceErrorKind('session_expired');
+          } else {
+            setSourceErrorKind('network_or_upstream');
+            void reportTelemetryEvent({
+              eventType: 'source_error',
+              summary: `Stream discovery error: ${media.title} S${streamSeasonNumber}E${streamEpisodeNumber}`,
+            });
+          }
         }
       } finally {
         if (!cancelled) setIsSearchingSources(false);
@@ -311,7 +347,7 @@ export function WatchView({
     currentEpisode?.number,
     currentEpisode?.anilistId,
     currentEpisode?.anilistEpisode,
-    lang,
+    sourceRetryNonce,
     userId,
     username,
   ]);
@@ -335,10 +371,23 @@ export function WatchView({
   };
 
   const handleManualSearchSources = async () => {
-    if (!currentEpisode) return;
+    if (!currentEpisode || isSearchingSources) return;
     setIsSearchingSources(true);
-    setSourceFetchError('');
+    setSourceErrorKind('none');
+    setUnairedAirDate('');
     try {
+      const refreshOutcome = await refreshActiveSession({ force: true });
+      if (refreshOutcome === 'expired') {
+        setWebSources([]);
+        setSourceErrorKind('session_expired');
+        return;
+      }
+      if (refreshOutcome === 'network_error') {
+        setWebSources([]);
+        setSourceErrorKind('network_or_upstream');
+        return;
+      }
+
       const res = await apiFetch('/api/media/find-sources', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -360,54 +409,46 @@ export function WatchView({
         }),
       });
       const data = await res.json().catch(() => ({}));
+      if (res.status === 401 || data?.sessionExpired || data?.requiresAuth || isSessionExpired()) {
+        setWebSources([]);
+        setSourceErrorKind('session_expired');
+        return;
+      }
       if (!res.ok) {
         setWebSources([]);
-        setSourceFetchError(
-          toFriendlyErrorMessage(
-            data?.error,
-            lang,
-            'مفيش سيرفرات شغالة دلوقتي، جرّب تاني.',
-            'Failed to search stream sources.'
-          )
-        );
+        setSourceErrorKind('network_or_upstream');
         return;
       }
       const nextSources = Array.isArray(data.sources) ? data.sources : [];
       setWebSources(nextSources);
       setManualPickedUrl(null);
       if (nextSources.length === 0) {
-        const epAir = currentEpisode?.airDate;
-        const todayIso = new Date().toISOString().slice(0, 10);
-        if (epAir && /^\d{4}-\d{2}-\d{2}$/.test(epAir) && epAir > todayIso) {
-          setSourceFetchError(
-            t(
-              lang,
-              `هذه الحلقة لم تُعرض رسمياً بعد (موعد العرض المتوقع: ${epAir}).`,
-              `This episode has not aired yet (Expected: ${epAir}).`
-            )
-          );
+        if (data?.upstreamFailed) {
+          setSourceErrorKind('network_or_upstream');
         } else {
-          setSourceFetchError(
-            t(
-              lang,
-              'لم يعثر الفحص المباشر على سيرفر شغال حالياً لهذا العمل.',
-              'No working stream server found for this episode right now.'
-            )
-          );
+          const epAir = currentEpisode?.airDate;
+          const todayIso = new Date().toISOString().slice(0, 10);
+          if (epAir && /^\d{4}-\d{2}-\d{2}$/.test(epAir) && epAir > todayIso) {
+            setUnairedAirDate(epAir);
+            setSourceErrorKind('unaired');
+          } else {
+            setSourceErrorKind('no_sources');
+          }
         }
+      } else {
+        setSourceErrorKind('none');
       }
     } catch {
-      setSourceFetchError(
-        t(lang, 'تعذر الاتصال بالخادم لفحص مصادر البث. حاول مجدداً.', 'Server connection error. Retry.')
-      );
+      setSourceErrorKind(isSessionExpired() ? 'session_expired' : 'network_or_upstream');
     } finally {
       setIsSearchingSources(false);
     }
   };
 
   const handleChangeSubtitleLang = async (subLang: string) => {
+    if (!currentEpisode || isArabicOrigin || isChangingSubLang) return;
     setPreferredSubLang(subLang);
-    if (!currentEpisode || isArabicOrigin) return;
+    setIsChangingSubLang(true);
     try {
       const res = await apiFetch('/api/media/subtitles', {
         method: 'POST',
@@ -428,6 +469,8 @@ export function WatchView({
       }
     } catch {
       // ignore
+    } finally {
+      setIsChangingSubLang(false);
     }
   };
 
@@ -688,7 +731,12 @@ export function WatchView({
           webSources={webSources}
           availableSubtitles={availableSubtitles}
           isSearchingSources={isSearchingSources}
-          sourceFetchError={sourceFetchError}
+          sourceErrorKind={sourceErrorKind}
+          unairedAirDate={unairedAirDate}
+          isReauthenticatingSession={isReauthenticatingSession}
+          reauthError={reauthError}
+          onReauthenticateSession={onReauthenticateSession}
+          isChangingSubLang={isChangingSubLang}
           isResyncingSubtitles={isResyncingSubtitles}
           preferredSubLang={preferredSubLang}
           onChangeSubLang={handleChangeSubtitleLang}

@@ -1,18 +1,80 @@
+import { useSyncExternalStore } from 'react';
+
 const DEVICE_ID_STORAGE_KEY = 'nyxo_device_id';
+const DEFAULT_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 
-// Session bearer token kept strictly in React/JS memory (never written to localStorage)
+export type SessionStatus = 'signed_out' | 'active' | 'expired';
+export type SessionRefreshOutcome = 'ok' | 'expired' | 'network_error';
+
+// Session bearer token & expiry kept strictly in JS memory (never written to localStorage)
 let inMemorySessionToken = '';
+let sessionExpiresAtMs = 0;
+let lastRefreshSucceededAtMs = 0;
+let sessionStatus: SessionStatus = 'signed_out';
+let inflightRefreshPromise: Promise<SessionRefreshOutcome> | null = null;
 
-export function setApiSessionToken(token: string): void {
+const sessionListeners = new Set<() => void>();
+
+function notifySessionListeners(): void {
+  for (const listener of sessionListeners) {
+    listener();
+  }
+}
+
+export function subscribeSessionState(listener: () => void): () => void {
+  sessionListeners.add(listener);
+  return () => {
+    sessionListeners.delete(listener);
+  };
+}
+
+export function getSessionStatus(): SessionStatus {
+  return sessionStatus;
+}
+
+export function useSessionStatus(): SessionStatus {
+  return useSyncExternalStore(subscribeSessionState, getSessionStatus, getSessionStatus);
+}
+
+export function setApiSessionToken(token: string, expiresInMs = DEFAULT_SESSION_TTL_MS): void {
   inMemorySessionToken = token || '';
+  if (inMemorySessionToken) {
+    const ttl = Number.isFinite(expiresInMs) && expiresInMs > 0 ? expiresInMs : DEFAULT_SESSION_TTL_MS;
+    sessionExpiresAtMs = Date.now() + ttl;
+    lastRefreshSucceededAtMs = Date.now();
+    sessionStatus = 'active';
+  } else {
+    sessionExpiresAtMs = 0;
+    lastRefreshSucceededAtMs = 0;
+    sessionStatus = 'signed_out';
+  }
+  notifySessionListeners();
 }
 
 export function clearApiSessionToken(): void {
   inMemorySessionToken = '';
+  sessionExpiresAtMs = 0;
+  lastRefreshSucceededAtMs = 0;
+  sessionStatus = 'signed_out';
+  notifySessionListeners();
+}
+
+export function markSessionExpired(): void {
+  inMemorySessionToken = '';
+  sessionExpiresAtMs = 0;
+  lastRefreshSucceededAtMs = 0;
+  if (sessionStatus !== 'expired') {
+    sessionStatus = 'expired';
+    notifySessionListeners();
+  }
+}
+
+export function isSessionExpired(): boolean {
+  return sessionStatus === 'expired';
 }
 
 export function hasApiSessionToken(): boolean {
-  return Boolean(inMemorySessionToken);
+  return Boolean(inMemorySessionToken) && (!sessionExpiresAtMs || Date.now() < sessionExpiresAtMs);
 }
 
 export function getOrCreateDeviceId(): string {
@@ -58,17 +120,128 @@ export function getDeviceLabel(): string {
   }
 }
 
+const AUTH_HANDSHAKE_PATHS = new Set([
+  '/api/auth/session',
+  '/api/auth/register-request',
+  '/api/auth/login-check',
+  '/api/auth/otp/verify',
+  '/api/auth/otp/resend',
+  '/api/auth/logout',
+  '/api/admin/pin-status',
+  '/api/admin/setup-pin',
+  '/api/admin/verify-pin',
+]);
+
+function extractRequestPathname(input: string): string {
+  try {
+    if (input.startsWith('/')) {
+      return input.split('?')[0];
+    }
+    return new URL(input).pathname;
+  } catch {
+    return input.split('?')[0];
+  }
+}
+
 export async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  const pathname = extractRequestPathname(input);
+  const isHandshake = AUTH_HANDSHAKE_PATHS.has(pathname);
+
+  if (!isHandshake && sessionStatus === 'expired') {
+    return new Response(JSON.stringify({ sessionExpired: true, requiresAuth: true }), {
+      status: 401,
+      statusText: 'Unauthorized',
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
   const headers = new Headers(init.headers || undefined);
   headers.set('X-Requested-With', 'NYXO');
   if (inMemorySessionToken && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${inMemorySessionToken}`);
   }
-  return fetch(input, {
+
+  const res = await fetch(input, {
     ...init,
     headers,
     credentials: 'same-origin',
   });
+
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  let bodyRequiresAuth = false;
+  if (contentType.includes('application/json')) {
+    const parsed = await res
+      .clone()
+      .json()
+      .catch(() => null);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      (parsed as { requiresAuth?: unknown }).requiresAuth === true
+    ) {
+      bodyRequiresAuth = true;
+    }
+  }
+
+  if ((res.status === 401 && !isHandshake) || bodyRequiresAuth) {
+    markSessionExpired();
+    return new Response(JSON.stringify({ sessionExpired: true, requiresAuth: true }), {
+      status: 401,
+      statusText: 'Unauthorized',
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  return res;
+}
+
+export async function refreshActiveSession(options?: {
+  force?: boolean;
+}): Promise<SessionRefreshOutcome> {
+  if (sessionStatus === 'expired') {
+    return 'expired';
+  }
+  if (!options?.force && sessionStatus === 'active' && Date.now() - lastRefreshSucceededAtMs < 5000) {
+    return 'ok';
+  }
+  if (inflightRefreshPromise) {
+    return inflightRefreshPromise;
+  }
+
+  inflightRefreshPromise = (async (): Promise<SessionRefreshOutcome> => {
+    try {
+      const res = await apiFetch('/api/auth/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      if (res.status === 401) {
+        return 'expired';
+      }
+      if (!res.ok) {
+        return 'network_error';
+      }
+      const data = await res.json().catch(() => null);
+      if (data?.requiresAuth || data?.sessionExpired) {
+        markSessionExpired();
+        return 'expired';
+      }
+      if (typeof data?.sessionToken === 'string' && data.sessionToken) {
+        setApiSessionToken(
+          data.sessionToken,
+          typeof data.expiresInMs === 'number' ? data.expiresInMs : DEFAULT_SESSION_TTL_MS
+        );
+      } else {
+        lastRefreshSucceededAtMs = Date.now();
+      }
+      return 'ok';
+    } catch {
+      return 'network_error';
+    } finally {
+      inflightRefreshPromise = null;
+    }
+  })();
+
+  return inflightRefreshPromise;
 }
 
 export async function reportTelemetryEvent(params: {
@@ -78,7 +251,7 @@ export async function reportTelemetryEvent(params: {
   watchingTitle?: string;
   watchingMeta?: string;
 }): Promise<void> {
-  if (!inMemorySessionToken) return;
+  if (!inMemorySessionToken || sessionStatus !== 'active') return;
   try {
     await apiFetch('/api/telemetry/event', {
       method: 'POST',
