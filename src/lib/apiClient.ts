@@ -120,6 +120,14 @@ export function getDeviceLabel(): string {
   }
 }
 
+// A subtitle file that fails must not flip the whole app to session-expired. These paths still
+// carry the bearer token and still report their own failure, they just never sign the app out.
+const NON_FATAL_AUTH_PATHS = new Set([
+  '/api/subtitles/vtt',
+  '/api/subtitles/natural',
+  '/api/subtitles/translated',
+]);
+
 const AUTH_HANDSHAKE_PATHS = new Set([
   '/api/auth/session',
   '/api/auth/register-request',
@@ -145,7 +153,8 @@ function extractRequestPathname(input: string): string {
 
 export async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
   const pathname = extractRequestPathname(input);
-  const isHandshake = AUTH_HANDSHAKE_PATHS.has(pathname);
+  const isHandshake =
+    AUTH_HANDSHAKE_PATHS.has(pathname) || NON_FATAL_AUTH_PATHS.has(pathname);
 
   if (!isHandshake && sessionStatus === 'expired') {
     return new Response(JSON.stringify({ sessionExpired: true, requiresAuth: true }), {

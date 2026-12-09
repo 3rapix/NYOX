@@ -94,6 +94,7 @@ export function WatchView({
   const [sourceRetryNonce, setSourceRetryNonce] = useState(0);
   const [webSources, setWebSources] = useState<WebSourceLink[]>([]);
   const [availableSubtitles, setAvailableSubtitles] = useState<SubtitleTrackOption[]>([]);
+  const [subtitleListFailed, setSubtitleListFailed] = useState(false);
   const [manualPickedUrl, setManualPickedUrl] = useState<string | null>(null);
   const [resyncedSubUrl, setResyncedSubUrl] = useState<string | null>(null);
   const [isChangingSubLang, setIsChangingSubLang] = useState(false);
@@ -101,16 +102,15 @@ export function WatchView({
   const [preferredSubLang, setPreferredSubLang] = useState('ar');
   const triedSubUrlsRef = useRef<Set<string>>(new Set());
 
+  // Arabic-origin is taken only from stored data that says so explicitly. It is never inferred
+  // from an Arabic title: that inference denied subtitles to every hand-added and bulk-imported
+  // Arabic-titled item. Manual and bulk imports must declare it (see the note in the patch report).
   const isArabicOrigin = Boolean(
     media.originalLanguage === 'ar' ||
       (media.subtitleLanguage?.includes('عربي') && !media.subtitleLanguage?.includes('مترجم')) ||
       /Original\s*\(Arabic\)/i.test(media.subtitleLanguage || '') ||
       media.provider?.includes('المحتوى العربي') ||
-      media.provider?.includes('Arabic Content') ||
-      (((!media.imdbId && !media.tmdbId) ||
-        media.provider === 'manual' ||
-        media.provider === 'bulk_import') &&
-        /[\u0600-\u06FF]/.test(media.originalTitle || media.title))
+      media.provider?.includes('Arabic Content')
   );
 
   useEffect(() => {
@@ -299,8 +299,20 @@ export function WatchView({
                   episodeNumber: streamEpisodeNumber,
                   preferredLang: preferredSubLang,
                 }),
-              }).then((r) => r.json().catch(() => ({ subtitles: [] })))
-            : Promise.resolve({ subtitles: [] }),
+              })
+                .then(async (r) => {
+                  if (!r.ok) return { subtitles: [], failed: true };
+                  const payload = await r.json().catch(() => null);
+                  if (!payload || !Array.isArray(payload.subtitles)) {
+                    return { subtitles: [], failed: true };
+                  }
+                  return {
+                    subtitles: payload.subtitles as SubtitleTrackOption[],
+                    failed: false,
+                  };
+                })
+                .catch(() => ({ subtitles: [], failed: true }))
+            : Promise.resolve({ subtitles: [] as SubtitleTrackOption[], failed: false }),
         ]);
         if (!cancelled) {
           const fetchedSources = Array.isArray(srcRes?.sources) ? srcRes.sources : [];
@@ -340,11 +352,8 @@ export function WatchView({
           } else {
             setSourceErrorKind('none');
           }
-          if (Array.isArray(subRes?.subtitles)) {
-            setAvailableSubtitles(subRes.subtitles);
-          } else {
-            setAvailableSubtitles([]);
-          }
+          setAvailableSubtitles(Array.isArray(subRes?.subtitles) ? subRes.subtitles : []);
+          setSubtitleListFailed(Boolean(subRes?.failed));
         }
       } catch (err) {
         if (!cancelled) {
@@ -490,8 +499,11 @@ export function WatchView({
     }
   };
 
-  const handleChangeSubtitleLang = async (subLang: string) => {
-    if (!currentEpisode || isArabicOrigin || isChangingSubLang) return;
+  const handleChangeSubtitleLang = async (
+    subLang: string
+  ): Promise<{ ok: boolean; message?: string }> => {
+    if (!currentEpisode || isArabicOrigin || isChangingSubLang) return { ok: false };
+    const previousLang = preferredSubLang;
     setPreferredSubLang(subLang);
     setIsChangingSubLang(true);
     try {
@@ -508,12 +520,30 @@ export function WatchView({
           preferredLang: subLang,
         }),
       });
-      const data = await res.json();
-      if (res.ok && Array.isArray(data.subtitles)) {
+      const data = await res.json().catch(() => null);
+      if (res.ok && Array.isArray(data?.subtitles)) {
         setAvailableSubtitles(data.subtitles);
+        return { ok: true };
       }
+      setPreferredSubLang(previousLang);
+      return {
+        ok: false,
+        message: t(
+          lang,
+          'تعذر تحميل التراجم لهذه اللغة — تم الإبقاء على الترجمة الحالية.',
+          'Could not load subtitles for that language — kept the current track.'
+        ),
+      };
     } catch {
-      // ignore
+      setPreferredSubLang(previousLang);
+      return {
+        ok: false,
+        message: t(
+          lang,
+          'تعذر تحميل التراجم لهذه اللغة — تم الإبقاء على الترجمة الحالية.',
+          'Could not load subtitles for that language — kept the current track.'
+        ),
+      };
     } finally {
       setIsChangingSubLang(false);
     }
@@ -782,6 +812,7 @@ export function WatchView({
           isArabicOrigin={isArabicOrigin}
           webSources={webSources}
           availableSubtitles={availableSubtitles}
+          subtitleListFailed={subtitleListFailed}
           isSearchingSources={
             isSearchingSources || (sessionStatus === 'active' && needsFreshSourcesAfterReauth)
           }

@@ -218,8 +218,8 @@ export async function registerUserWithEmail(
   await updateProfile(cred.user, { displayName: cleanUser }).catch(() => {});
   await sendEmailVerification(cred.user).catch(() => {});
 
-  if (cred.user.emailVerified) {
-    const ref = doc(db, 'users', cred.user.uid);
+  const ref = doc(db, 'users', cred.user.uid);
+  try {
     await setDoc(ref, {
       uid: cred.user.uid,
       username: cleanUser.slice(0, 64),
@@ -235,7 +235,17 @@ export async function registerUserWithEmail(
       lastDeviceLabel: deviceLabel.slice(0, 160),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    }).catch(() => {});
+    });
+  } catch (error) {
+    const details = extractFirestoreErrorDetails(error);
+    console.error(
+      'Sign-up profile write failed: ',
+      JSON.stringify({
+        error: details.message,
+        operationType: OperationType.WRITE,
+        path: `users/${cred.user.uid}`,
+      })
+    );
   }
   return cred.user;
 }
@@ -248,42 +258,48 @@ export async function loginUserWithEmail(
 ): Promise<User> {
   const cleanEmail = email.trim().toLowerCase();
   const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
-  if (cred.user.emailVerified) {
-    try {
-      const ref = doc(db, 'users', cred.user.uid);
-      const snap = await getDoc(ref);
-      const fallbackName = (
-        cred.user.displayName ||
-        cleanEmail.split('@')[0] ||
-        'user'
-      ).slice(0, 64);
-      if (!snap.exists()) {
-        await setDoc(ref, {
-          uid: cred.user.uid,
-          username: fallbackName,
-          displayName: fallbackName.slice(0, 120),
-          email: cleanEmail.slice(0, 200),
-          photoURL: '',
-          role: 'user',
-          status: 'pending',
-          trustedDeviceCount: 0,
-          trustedDeviceIds: [],
-          trustedDeviceLabels: [],
-          lastDeviceId: deviceId.slice(0, 128),
-          lastDeviceLabel: deviceLabel.slice(0, 160),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } else if (snap.data()?.status !== 'banned') {
-        await updateDoc(ref, {
-          lastDeviceId: deviceId.slice(0, 128),
-          lastDeviceLabel: deviceLabel.slice(0, 160),
-          updatedAt: serverTimestamp(),
-        });
-      }
-    } catch {
-      // non-fatal if banned user tries updating telemetry; server login-check enforces ban strictly
+  try {
+    const ref = doc(db, 'users', cred.user.uid);
+    const snap = await getDoc(ref);
+    const fallbackName = (
+      cred.user.displayName ||
+      cleanEmail.split('@')[0] ||
+      'user'
+    ).slice(0, 64);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        uid: cred.user.uid,
+        username: fallbackName,
+        displayName: fallbackName.slice(0, 120),
+        email: cleanEmail.slice(0, 200),
+        photoURL: '',
+        role: 'user',
+        status: 'pending',
+        trustedDeviceCount: 0,
+        trustedDeviceIds: [],
+        trustedDeviceLabels: [],
+        lastDeviceId: deviceId.slice(0, 128),
+        lastDeviceLabel: deviceLabel.slice(0, 160),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else if (snap.data()?.status !== 'banned') {
+      await updateDoc(ref, {
+        lastDeviceId: deviceId.slice(0, 128),
+        lastDeviceLabel: deviceLabel.slice(0, 160),
+        updatedAt: serverTimestamp(),
+      });
     }
+  } catch (error) {
+    const details = extractFirestoreErrorDetails(error);
+    console.error(
+      'Sign-in profile sync failed: ',
+      JSON.stringify({
+        error: details.message,
+        operationType: OperationType.WRITE,
+        path: `users/${cred.user.uid}`,
+      })
+    );
   }
   return cred.user;
 }
@@ -354,13 +370,18 @@ const ALLOWED_PROFILE_KEYS = new Set([
   'updatedAt',
 ]);
 
+export interface ProfileSyncResult {
+  ok: boolean;
+  code?: string;
+  error?: string;
+}
+
 export async function upsertUserProfile(
   user: User,
   deviceId = '',
   deviceLabel = '',
   verifiedAdmin = false
-): Promise<void> {
-  if (!user.emailVerified && !verifiedAdmin) return;
+): Promise<ProfileSyncResult> {
   const path = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
   try {
@@ -477,8 +498,18 @@ export async function upsertUserProfile(
       }
     }
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    const details = extractFirestoreErrorDetails(error);
+    console.error(
+      'Profile sync failed: ',
+      JSON.stringify({
+        error: details.message,
+        operationType: OperationType.WRITE,
+        path,
+      })
+    );
+    return { ok: false, code: details.code, error: details.message };
   }
+  return { ok: true };
 }
 
 export async function saveAdminPinFirestore(

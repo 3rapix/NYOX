@@ -46,6 +46,7 @@ import {
   updateEpisodeSourceInFirestore,
   updateWatchProgress,
   upsertUserProfile,
+  type ProfileSyncResult,
 } from './lib/firebase';
 import {
   formatPlaybackTime,
@@ -139,6 +140,14 @@ export default function App() {
   const [libraryRetryNonce, setLibraryRetryNonce] = useState(0);
   const [isRetryingLibrary, setIsRetryingLibrary] = useState(false);
 
+  // The users/{uid} document is what puts an account in the admin user list, so a failed profile
+  // write is never discarded. This is the single place it is reported, and the single place to
+  // add an on-screen notice if you want one.
+  const reportProfileSyncFailure = useCallback((result: ProfileSyncResult) => {
+    if (result.ok) return;
+    console.error('[profile-sync] users/{uid} write failed:', result.code, result.error);
+  }, []);
+
   const [activeSection, setActiveSection] = useState<ActiveSection>('dashboard');
   const [watchlistFilter, setWatchlistFilter] = useState<WatchlistFilter>('all');
   const [filterType, setFilterType] = useState<FilterType>('all');
@@ -226,7 +235,7 @@ export default function App() {
           });
           setAuthNotice('');
           setReauthError('');
-          upsertUserProfile(freshUser, '', '', resolvedRole === 'admin').catch(() => {});
+          upsertUserProfile(freshUser, '', '', resolvedRole === 'admin').then(reportProfileSyncFailure);
           setAuthReady(true);
           return true;
         }
@@ -422,7 +431,7 @@ export default function App() {
         refreshCheck.expiresInMs ??
           (typeof data.expiresInMs === 'number' ? data.expiresInMs : undefined)
       );
-      upsertUserProfile(freshUser, '', '', resolvedRole === 'admin').catch(() => {});
+      upsertUserProfile(freshUser, '', '', resolvedRole === 'admin').then(reportProfileSyncFailure);
       return true;
     } catch {
       await routeToLoginFromExpiredSession('returning');
@@ -449,7 +458,7 @@ export default function App() {
         .then(({ user: freshUser }) => {
           setUser(freshUser);
           if (freshUser.emailVerified || payload.role === 'admin') {
-            upsertUserProfile(freshUser, '', '', payload.role === 'admin').catch(() => {});
+            upsertUserProfile(freshUser, '', '', payload.role === 'admin').then(reportProfileSyncFailure);
             setLibraryError(null);
             setLibraryRetryNonce((n) => n + 1);
           }
@@ -583,7 +592,7 @@ export default function App() {
       const { user: freshUser } = await refreshFirebaseUserAndToken(user);
       setUser(freshUser);
       if (freshUser.emailVerified || verifiedSession?.role === 'admin') {
-        await upsertUserProfile(freshUser, '', '', verifiedSession?.role === 'admin').catch(() => {});
+        await upsertUserProfile(freshUser, '', '', verifiedSession?.role === 'admin').then(reportProfileSyncFailure);
       }
       setLibraryError(null);
       setLibraryRetryNonce((n) => n + 1);
@@ -602,7 +611,7 @@ export default function App() {
       const { user: freshUser } = await refreshFirebaseUserAndToken(user);
       if (freshUser.emailVerified) {
         setUser(freshUser);
-        await upsertUserProfile(freshUser, '', '', verifiedSession.role === 'admin').catch(() => {});
+        await upsertUserProfile(freshUser, '', '', verifiedSession.role === 'admin').then(reportProfileSyncFailure);
         setLibraryError(null);
         setLibraryRetryNonce((n) => n + 1);
       }
@@ -798,7 +807,7 @@ export default function App() {
     const { user: freshUser } = await refreshFirebaseUserAndToken(user);
     setUser(freshUser);
     if (freshUser.emailVerified || verifiedSession?.role === 'admin') {
-      await upsertUserProfile(freshUser, '', '', verifiedSession?.role === 'admin').catch(() => {});
+      await upsertUserProfile(freshUser, '', '', verifiedSession?.role === 'admin').then(reportProfileSyncFailure);
     }
     const nextOrder = getNextAppendOrder(library);
     const newId = await saveDiscoveredMediaToLibrary(freshUser.uid, discovered, nextOrder);
@@ -818,7 +827,7 @@ export default function App() {
     const { user: freshUser } = await refreshFirebaseUserAndToken(user);
     setUser(freshUser);
     if (freshUser.emailVerified || verifiedSession?.role === 'admin') {
-      await upsertUserProfile(freshUser, '', '', verifiedSession?.role === 'admin').catch(() => {});
+      await upsertUserProfile(freshUser, '', '', verifiedSession?.role === 'admin').then(reportProfileSyncFailure);
     }
     const nextOrder = getNextAppendOrder(library);
     const newId = await addManualMediaToLibrary(freshUser.uid, {
@@ -842,7 +851,7 @@ export default function App() {
     const { user: freshUser } = await refreshFirebaseUserAndToken(user);
     setUser(freshUser);
     if (freshUser.emailVerified || verifiedSession?.role === 'admin') {
-      await upsertUserProfile(freshUser, '', '', verifiedSession?.role === 'admin').catch(() => {});
+      await upsertUserProfile(freshUser, '', '', verifiedSession?.role === 'admin').then(reportProfileSyncFailure);
     }
     const startOrder = getNextAppendOrder(library);
     return bulkImportWatchlistTitles(freshUser.uid, entries, startOrder, mediaType);

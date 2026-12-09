@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import type { SourceType, SubtitleTrackOption, WebSourceLink } from '../types/media';
 import {
+  apiFetch,
   markSessionExpired,
   refreshActiveSession,
   useSessionStatus,
@@ -57,6 +58,7 @@ interface NyxoPlayerProps {
   isArabicOrigin?: boolean;
   webSources?: WebSourceLink[];
   availableSubtitles?: SubtitleTrackOption[];
+  subtitleListFailed?: boolean;
   isSearchingSources?: boolean;
   sourceErrorKind?: SourceErrorKind;
   unairedAirDate?: string;
@@ -66,7 +68,9 @@ interface NyxoPlayerProps {
   isChangingSubLang?: boolean;
   isResyncingSubtitles?: boolean;
   preferredSubLang?: string;
-  onChangeSubLang?: (lang: string) => void;
+  onChangeSubLang?: (
+    lang: string
+  ) => Promise<{ ok: boolean; message?: string } | void> | void;
   onResyncSubtitles?: (opts?: {
     currentTimeSec?: number;
     currentOffsetSec?: number;
@@ -360,6 +364,7 @@ export function NyxoPlayer({
   isArabicOrigin = false,
   webSources = [],
   availableSubtitles = [],
+  subtitleListFailed = false,
   isSearchingSources = false,
   sourceErrorKind = 'none',
   unairedAirDate = '',
@@ -1168,12 +1173,10 @@ export function NyxoPlayer({
     const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
     let cancelled = false;
     setSubLoading(true);
-    fetch(normalizedFetchUrl, { signal: controller.signal, credentials: 'same-origin' })
+    // Authenticated wrapper: the track fetch carries the bearer token like every other API call.
+    // A failing subtitle file never flips the app to session-expired, it just keeps the old track.
+    apiFetch(normalizedFetchUrl, { signal: controller.signal })
       .then(async (res) => {
-        if (res.status === 401 && normalizedFetchUrl.startsWith('/api/')) {
-          markSessionExpired();
-          throw new Error('__SESSION_EXPIRED__');
-        }
         if (!res.ok) {
           throw new Error('__SUBTITLE_FETCH_FAILED__');
         }
@@ -1213,9 +1216,6 @@ export function NyxoPlayer({
       })
       .catch((err) => {
         if (cancelled) return;
-        if (err instanceof Error && err.message === '__SESSION_EXPIRED__') {
-          return;
-        }
         failedSubUrlsRef.current.add(effectiveSubUrl);
         const isAbort = err instanceof DOMException && err.name === 'AbortError';
         if (lastWorkingSubUrlRef.current && effectiveSubUrl !== lastWorkingSubUrlRef.current) {
@@ -1962,58 +1962,6 @@ export function NyxoPlayer({
             </div>
           )}
 
-          {/* Pre-Playback Arabic Subtitle Confirmation Prompt */}
-          {showPrePlaySubPrompt && sessionStatus !== 'expired' && (
-            <div
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="preplay-sub-prompt-title"
-              className={`${
-                isNativeFullscreen
-                  ? 'absolute inset-0 z-30'
-                  : 'fixed inset-0 z-50 sm:absolute sm:inset-0 sm:z-30'
-              } flex items-center justify-center overflow-y-auto overscroll-contain bg-black/80 p-3 backdrop-blur-sm sm:p-4`}
-            >
-              <div className="my-auto max-h-[calc(100dvh-1.5rem)] w-full max-w-md space-y-3 overflow-y-auto rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-4 text-center shadow-2xl sm:max-h-full sm:space-y-4 sm:p-6">
-                <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-full border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)] text-[color:var(--nyxo-accent)] sm:h-12 sm:w-12">
-                  <Subtitles className="h-5 w-5 sm:h-6 sm:w-6" />
-                </div>
-                <div className="space-y-1.5">
-                  <h3
-                    id="preplay-sub-prompt-title"
-                    className="text-sm font-bold text-[color:var(--nyxo-text)] sm:text-base"
-                  >
-                    {t(lang, 'هل تريد تشغيل الترجمة العربية؟', 'Enable subtitles automatically?')}
-                  </h3>
-                  <p className="text-xs leading-relaxed text-[color:var(--nyxo-text-muted)]">
-                    {subLoading
-                      ? t(lang, 'جاري فحص ومطابقة أدق ملف ترجمة لهذه الحلقة...', 'Checking best matching subtitle file for this episode...')
-                      : cues.length > 0
-                      ? t(lang, 'تم تجهيز الترجمة الموثّقة — سيتم تشغيلها ومزامنتها تلقائياً مع الفيديو.', 'Verified subtitles ready — will play and sync automatically.')
-                      : t(lang, 'سيفعّل NYXO الترجمة ومزامنتها تلقائياً مع الفيديو فور توفرها.', 'NYXO will enable and sync subtitles automatically once available.')}
-                  </p>
-                </div>
-                <div className="flex flex-col gap-2 sm:flex-row sm:justify-center">
-                  <button
-                    type="button"
-                    onClick={() => handleAnswerSubtitlePrompt(true)}
-                    className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-5 py-2.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] sm:w-auto"
-                  >
-                    <Check className="h-4 w-4" />
-                    <span>{t(lang, 'نعم، شغّل الترجمة تلقائياً', 'Yes, enable auto subtitles')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleAnswerSubtitlePrompt(false)}
-                    className="inline-flex min-h-[40px] w-full items-center justify-center rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-bg)] px-5 py-2.5 text-xs font-semibold text-[color:var(--nyxo-text)] transition hover:bg-[color:var(--nyxo-surface-2)] sm:w-auto"
-                  >
-                    {t(lang, 'المشاهدة بدون ترجمة', 'Watch without subtitles')}
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
           {/* Silent Background Auto-Detected Drift Suggestion Banner */}
           {detectedDriftPrompt && !isResyncingSubtitles && subPromptAnswered && sessionStatus !== 'expired' && (
             <div className="absolute top-4 left-4 z-40 flex items-center gap-2 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)]/95 px-3 py-2 text-xs text-[color:var(--nyxo-text)] shadow-xl backdrop-blur-sm">
@@ -2353,7 +2301,19 @@ export function NyxoPlayer({
                             key={lng.id}
                             type="button"
                             disabled={isChangingSubLang}
-                            onClick={() => onChangeSubLang(lng.id)}
+                            onClick={() => {
+                              void Promise.resolve(onChangeSubLang(lng.id)).then((result) => {
+                                if (!result) return;
+                                if (result.ok) {
+                                  setSubTrackError('');
+                                  return;
+                                }
+                                if (result.message) {
+                                  setSubTrackError(result.message);
+                                  showOsd(result.message);
+                                }
+                              });
+                            }}
                             className={`rounded-lg px-2 py-0.5 text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
                               preferredSubLang === lng.id
                                 ? 'bg-white text-black'
@@ -2469,6 +2429,12 @@ export function NyxoPlayer({
                     <p className="text-[11px] text-zinc-500">
                       {subLoading || isChangingSubLang
                         ? t(lang, 'جاري تحميل أشهر ملفات الترجمة...', 'Loading top subtitle tracks...')
+                        : subtitleListFailed
+                        ? t(
+                            lang,
+                            'تعذر تحميل قائمة التراجم لهذه الحلقة — تحقق من الاتصال وحاول مجدداً.',
+                            'Could not load the subtitle list for this episode — check your connection and try again.'
+                          )
                         : t(lang, 'لا توجد ملفات ترجمة خارجية متاحة لهذه الحلقة حالياً.', 'No external subtitles available for this episode.')}
                     </p>
                   )}
@@ -2586,6 +2552,56 @@ export function NyxoPlayer({
           </button>
         </div>
       </div>
+
+      {/* Pre-Playback Arabic Subtitle Confirmation Prompt. Rendered as a sibling of the player,
+          not inside the video wrapper: that wrapper is marked inert while this prompt is open, so
+          a prompt nested in it can never be clicked. */}
+      {showPrePlaySubPrompt && sessionStatus !== 'expired' && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="preplay-sub-prompt-title"
+          className="fixed inset-0 z-[60] flex items-center justify-center overflow-y-auto overscroll-contain bg-black/80 p-3 backdrop-blur-sm sm:p-4"
+        >
+          <div className="my-auto max-h-[calc(100dvh-1.5rem)] w-full max-w-md space-y-3 overflow-y-auto rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-4 text-center shadow-2xl sm:max-h-full sm:space-y-4 sm:p-6">
+            <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-full border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)] text-[color:var(--nyxo-accent)] sm:h-12 sm:w-12">
+              <Subtitles className="h-5 w-5 sm:h-6 sm:w-6" />
+            </div>
+            <div className="space-y-1.5">
+              <h3
+                id="preplay-sub-prompt-title"
+                className="text-sm font-bold text-[color:var(--nyxo-text)] sm:text-base"
+              >
+                {t(lang, 'هل تريد تشغيل الترجمة العربية؟', 'Enable subtitles automatically?')}
+              </h3>
+              <p className="text-xs leading-relaxed text-[color:var(--nyxo-text-muted)]">
+                {subLoading
+                  ? t(lang, 'جاري فحص ومطابقة أدق ملف ترجمة لهذه الحلقة...', 'Checking best matching subtitle file for this episode...')
+                  : cues.length > 0
+                  ? t(lang, 'تم تجهيز الترجمة الموثّقة — سيتم تشغيلها ومزامنتها تلقائياً مع الفيديو.', 'Verified subtitles ready — will play and sync automatically.')
+                  : t(lang, 'سيفعّل NYXO الترجمة ومزامنتها تلقائياً مع الفيديو فور توفرها.', 'NYXO will enable and sync subtitles automatically once available.')}
+              </p>
+            </div>
+            <div className="flex flex-col gap-2 sm:flex-row sm:justify-center">
+              <button
+                type="button"
+                onClick={() => handleAnswerSubtitlePrompt(true)}
+                className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-5 py-2.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] sm:w-auto"
+              >
+                <Check className="h-4 w-4" />
+                <span>{t(lang, 'نعم، شغّل الترجمة تلقائياً', 'Yes, enable auto subtitles')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleAnswerSubtitlePrompt(false)}
+                className="inline-flex min-h-[40px] w-full items-center justify-center rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-bg)] px-5 py-2.5 text-xs font-semibold text-[color:var(--nyxo-text)] transition hover:bg-[color:var(--nyxo-surface-2)] sm:w-auto"
+              >
+                {t(lang, 'المشاهدة بدون ترجمة', 'Watch without subtitles')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
