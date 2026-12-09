@@ -11,9 +11,13 @@ export function formatPlaybackTime(seconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-export function formatMinutesLabel(seconds: number): string {
+export function formatMinutesLabel(seconds: number, lang: 'ar' | 'en' = 'ar'): string {
   const mins = Math.floor(Math.max(0, seconds) / 60);
   const secs = Math.floor(Math.max(0, seconds) % 60);
+  if (lang === 'en') {
+    if (mins === 0) return `${secs}s`;
+    return `${mins}:${String(secs).padStart(2, '0')}`;
+  }
   if (mins === 0) return `الثانية ${secs}`;
   return `الدقيقة ${mins}:${String(secs).padStart(2, '0')}`;
 }

@@ -15,7 +15,7 @@ const WELCOME_EXACT_COPY =
 
 export function WelcomeScreen({ lang, onChangeLang, onNext }: WelcomeScreenProps) {
   return (
-    <div className="relative flex min-h-screen w-full items-center justify-center overflow-hidden bg-black px-4 py-10 text-white">
+    <div className="relative flex min-h-dvh w-full flex-col justify-between gap-6 overflow-x-clip bg-black px-[max(1rem,env(safe-area-inset-left))] pt-[max(1rem,env(safe-area-inset-top))] pb-[max(2rem,env(safe-area-inset-bottom))] text-white sm:px-6">
       {/* Welcome Screen Exclusive Background */}
       <div className="pointer-events-none absolute inset-0">
         <img
@@ -27,7 +27,7 @@ export function WelcomeScreen({ lang, onChangeLang, onNext }: WelcomeScreenProps
       </div>
 
       {/* Top Controls */}
-      <div className="absolute top-5 right-5 left-5 z-20 mx-auto flex max-w-4xl items-center justify-between">
+      <div className="relative z-20 mx-auto flex w-full max-w-4xl items-center justify-between gap-3">
         <img
           src="/assets/aistudio/NYXO-removebg-preview_14e39015.png"
           alt="NYXO"
@@ -39,7 +39,7 @@ export function WelcomeScreen({ lang, onChangeLang, onNext }: WelcomeScreenProps
           <button
             type="button"
             onClick={() => onChangeLang('ar')}
-            className={`rounded-[7px] px-3 py-1.5 text-xs font-bold transition ${
+            className={`min-h-[36px] rounded-[7px] px-3 py-1.5 text-xs font-bold transition ${
               lang === 'ar'
                 ? 'bg-white text-black'
                 : 'text-neutral-300 hover:text-white'
@@ -50,7 +50,7 @@ export function WelcomeScreen({ lang, onChangeLang, onNext }: WelcomeScreenProps
           <button
             type="button"
             onClick={() => onChangeLang('en')}
-            className={`rounded-[7px] px-3 py-1.5 text-xs font-bold transition ${
+            className={`min-h-[36px] rounded-[7px] px-3 py-1.5 text-xs font-bold transition ${
               lang === 'en'
                 ? 'bg-white text-black'
                 : 'text-neutral-300 hover:text-white'
@@ -62,10 +62,10 @@ export function WelcomeScreen({ lang, onChangeLang, onNext }: WelcomeScreenProps
       </div>
 
       {/* Transparent Center Content over Cat Image */}
-      <div className="relative z-10 w-full max-w-2xl bg-transparent p-6 text-center sm:p-10">
+      <div className="relative z-10 mx-auto my-auto w-full max-w-2xl bg-transparent p-3 text-center sm:p-10">
         <h1
           dir={lang === 'ar' ? 'rtl' : 'ltr'}
-          className={`font-welcome text-4xl font-extrabold tracking-tight text-white [text-shadow:0_4px_24px_rgba(0,0,0,0.95)] sm:text-6xl ${
+          className={`font-welcome text-3xl font-extrabold tracking-tight text-white [text-shadow:0_4px_24px_rgba(0,0,0,0.95)] sm:text-6xl ${
             lang === 'en' ? 'lowercase' : ''
           }`}
         >
@@ -74,16 +74,16 @@ export function WelcomeScreen({ lang, onChangeLang, onNext }: WelcomeScreenProps
 
         <p
           dir="rtl"
-          className="mx-auto mt-6 max-w-xl text-base leading-loose font-semibold text-white [text-shadow:0_2px_14px_rgba(0,0,0,0.98)] sm:text-lg"
+          className="mx-auto mt-5 max-w-xl text-sm leading-loose font-semibold text-white [text-shadow:0_2px_14px_rgba(0,0,0,0.98)] sm:mt-6 sm:text-lg"
         >
           {WELCOME_EXACT_COPY}
         </p>
 
-        <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row">
+        <div className="mt-7 flex flex-col items-center justify-center gap-3 sm:mt-8 sm:flex-row">
           <button
             type="button"
             onClick={onNext}
-            className="nyxo-ease inline-flex min-h-[48px] min-w-[180px] items-center justify-center gap-2.5 rounded-[var(--nyxo-radius-control)] bg-white px-8 py-3 text-sm font-extrabold text-black shadow-2xl transition duration-200 hover:bg-neutral-200"
+            className="nyxo-ease inline-flex min-h-[48px] w-full max-w-[240px] items-center justify-center gap-2.5 rounded-[var(--nyxo-radius-control)] bg-white px-8 py-3 text-sm font-extrabold text-black shadow-2xl transition duration-200 hover:bg-neutral-200 sm:w-auto sm:min-w-[180px]"
           >
             <span>{t(lang, 'التالي', 'Next')}</span>
             {lang === 'ar' ? (
@@ -94,6 +94,8 @@ export function WelcomeScreen({ lang, onChangeLang, onNext }: WelcomeScreenProps
           </button>
         </div>
       </div>
+
+      <div aria-hidden="true" className="h-2" />
     </div>
   );
 }

@@ -139,8 +139,8 @@ export function DashboardView({
               </div>
             )}
 
-            <div className="relative z-10 grid grid-cols-1 items-center gap-8 p-6 sm:p-10 lg:min-h-[340px] lg:grid-cols-12">
-              <div className="space-y-5 lg:col-span-9">
+            <div className="relative z-10 grid grid-cols-1 items-center gap-6 p-5 sm:gap-8 sm:p-10 lg:min-h-[340px] lg:grid-cols-12">
+              <div className="min-w-0 space-y-4 sm:space-y-5 lg:col-span-9">
                 <div className="flex flex-wrap items-center gap-3">
                   <span
                     id="dashboard-next-up-heading"
@@ -157,7 +157,7 @@ export function DashboardView({
                 </div>
 
                 <div className="space-y-2.5">
-                  <h1 className="text-3xl font-black tracking-tight text-[color:var(--nyxo-text)] sm:text-5xl text-balance">
+                  <h1 className="break-words text-2xl font-black tracking-tight text-[color:var(--nyxo-text)] sm:text-4xl lg:text-5xl text-balance">
                     {nextUp.title}
                   </h1>
                   <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[color:var(--nyxo-text-muted)] sm:text-sm">
@@ -189,11 +189,11 @@ export function DashboardView({
                   </p>
                 )}
 
-                <div className="flex flex-wrap items-center gap-3 pt-1">
+                <div className="flex flex-wrap items-center gap-2.5 pt-1 sm:gap-3">
                   <button
                     type="button"
                     onClick={() => onWatchMedia(nextUp)}
-                    className="nyxo-ease inline-flex min-h-[48px] items-center gap-2.5 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-7 py-3 text-sm font-extrabold text-[color:var(--nyxo-accent-fg)] shadow-xl transition duration-200 hover:bg-[color:var(--nyxo-accent-hover)] whitespace-nowrap"
+                    className="nyxo-ease inline-flex min-h-[48px] w-full items-center justify-center gap-2.5 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-6 py-3 text-sm font-extrabold text-[color:var(--nyxo-accent-fg)] shadow-xl transition duration-200 hover:bg-[color:var(--nyxo-accent-hover)] whitespace-nowrap sm:w-auto sm:px-7"
                   >
                     <Play className="h-4 w-4 fill-current" />
                     <span>{t(lang, 'ابدأ المشاهدة', 'Start Watching')}</span>
@@ -202,7 +202,7 @@ export function DashboardView({
                   <button
                     type="button"
                     onClick={() => onQuickToggleCompleted(nextUp)}
-                    className="nyxo-ease inline-flex min-h-[48px] items-center gap-2 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)] px-5 py-3 text-xs font-bold text-[color:var(--nyxo-text)] transition duration-200 hover:bg-[color:var(--nyxo-surface-hover)] whitespace-nowrap"
+                    className="nyxo-ease inline-flex min-h-[46px] flex-1 items-center justify-center gap-2 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)] px-4 py-3 text-xs font-bold text-[color:var(--nyxo-text)] transition duration-200 hover:bg-[color:var(--nyxo-surface-hover)] whitespace-nowrap sm:min-h-[48px] sm:flex-none sm:px-5"
                   >
                     <Check className="h-4 w-4" />
                     <span>{t(lang, 'خلصت', 'Done')}</span>
@@ -211,7 +211,7 @@ export function DashboardView({
                   <button
                     type="button"
                     onClick={() => onOpenDetails(nextUp)}
-                    className="nyxo-ease inline-flex min-h-[48px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)]/60 px-4 py-3 text-xs font-semibold text-[color:var(--nyxo-text-muted)] transition duration-200 hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] whitespace-nowrap"
+                    className="nyxo-ease inline-flex min-h-[46px] flex-1 items-center justify-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)]/60 px-4 py-3 text-xs font-semibold text-[color:var(--nyxo-text-muted)] transition duration-200 hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] whitespace-nowrap sm:min-h-[48px] sm:flex-none"
                   >
                     <Info className="h-4 w-4" />
                     <span>{t(lang, 'التفاصيل', 'Details')}</span>
@@ -226,6 +226,7 @@ export function DashboardView({
                       src={nextUp.posterUrl}
                       alt={nextUp.title}
                       mediaType={nextUp.mediaType}
+                      lang={lang}
                       className="h-full w-full object-cover"
                     />
                   </div>
@@ -439,6 +440,7 @@ export function DashboardView({
                         src={item.posterUrl}
                         alt={item.title}
                         mediaType={item.mediaType}
+                        lang={lang}
                         className="h-full w-full object-cover"
                       />
                     </button>
@@ -455,7 +457,7 @@ export function DashboardView({
                       <button
                         type="button"
                         onClick={() => onOpenDetails(item)}
-                        className="block w-full truncate text-start text-sm font-bold text-[color:var(--nyxo-text)] hover:underline"
+                        className="line-clamp-2 block w-full break-words text-start text-sm leading-snug font-bold text-[color:var(--nyxo-text)] hover:underline"
                       >
                         {item.title}
                       </button>
@@ -475,7 +477,7 @@ export function DashboardView({
                     <button
                       type="button"
                       onClick={() => onWatchMedia(item)}
-                      className="nyxo-ease inline-flex min-h-[38px] flex-1 items-center justify-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-4 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)]"
+                      className="nyxo-ease inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-4 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] sm:min-h-[38px]"
                     >
                       <Play className="h-3.5 w-3.5 fill-current" />
                       <span>{t(lang, 'متابعة', 'Resume')}</span>
@@ -483,7 +485,7 @@ export function DashboardView({
                     <button
                       type="button"
                       onClick={() => onQuickToggleCompleted(item)}
-                      className="nyxo-ease inline-flex min-h-[38px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface-2)] px-3.5 py-2 text-xs font-semibold text-[color:var(--nyxo-text-muted)] transition hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)]"
+                      className="nyxo-ease inline-flex min-h-[44px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface-2)] px-3.5 py-2 text-xs font-semibold text-[color:var(--nyxo-text-muted)] transition hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] sm:min-h-[38px]"
                     >
                       <Check className="h-3.5 w-3.5" />
                       <span>{t(lang, 'خلصت', 'Done')}</span>

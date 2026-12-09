@@ -21,7 +21,7 @@ import type {
   SeasonData,
 } from '../types/media';
 import { formatMinutesLabel, formatPlaybackTime } from '../lib/formatTime';
-import { mediaTypeLabelTranslated, t, type AppLang } from '../lib/i18n';
+import { mediaTypeLabelTranslated, t, translateSubtitleLanguageLabel, type AppLang } from '../lib/i18n';
 import { getEffectiveWatchStatus, watchStatusLabel } from '../lib/watchlist';
 import { MediaPoster } from './MediaPoster';
 
@@ -142,7 +142,11 @@ export function ShowDetailView({
       const added = await onRefreshEpisodes(media, seasons);
       setRefreshNote(
         added > 0
-          ? t(lang, `تمت إضافة ${added} حلقة جديدة`, `Added ${added} new episodes`)
+          ? t(
+              lang,
+              `تمت إضافة ${added} حلقة جديدة`,
+              added === 1 ? 'Added 1 new episode' : `Added ${added} new episodes`
+            )
           : t(lang, 'الحلقات محدثة', 'Episodes up to date')
       );
     } catch {
@@ -161,11 +165,11 @@ export function ShowDetailView({
   return (
     <div className="space-y-8">
       {/* Top Action Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4">
         <button
           type="button"
           onClick={onBack}
-          className="nyxo-ease inline-flex min-h-[40px] items-center gap-2 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-4 py-2 text-xs font-semibold text-[color:var(--nyxo-text)] transition duration-200 hover:border-[color:var(--nyxo-border-strong)] hover:bg-[color:var(--nyxo-surface-2)]"
+          className="nyxo-ease inline-flex min-h-[44px] items-center gap-2 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-4 py-2 text-xs font-semibold text-[color:var(--nyxo-text)] transition duration-200 hover:border-[color:var(--nyxo-border-strong)] hover:bg-[color:var(--nyxo-surface-2)] sm:min-h-[40px]"
         >
           {lang === 'ar' ? <ArrowRight className="h-4 w-4" /> : <ArrowLeft className="h-4 w-4" />}
           <span>{t(lang, 'العودة للمكتبة', 'Back to Library')}</span>
@@ -177,7 +181,7 @@ export function ShowDetailView({
               type="button"
               onClick={() => onToggleDoneOneTap(media)}
               aria-pressed={isCompleted}
-              className={`nyxo-ease inline-flex min-h-[40px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] px-4 py-2 text-xs font-bold transition ${
+              className={`nyxo-ease inline-flex min-h-[44px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] px-4 py-2 text-xs font-bold transition sm:min-h-[40px] ${
                 isCompleted
                   ? 'bg-[color:var(--nyxo-accent)] text-[color:var(--nyxo-accent-fg)]'
                   : 'border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] text-[color:var(--nyxo-text)] hover:bg-[color:var(--nyxo-surface-2)]'
@@ -192,7 +196,7 @@ export function ShowDetailView({
               type="button"
               onClick={handleRefreshEpisodesClick}
               disabled={isRefreshingEps || isLoadingSeasons}
-              className="nyxo-ease inline-flex min-h-[40px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-3.5 py-2 text-xs text-[color:var(--nyxo-text-muted)] transition duration-200 hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] disabled:opacity-50"
+              className="nyxo-ease inline-flex min-h-[44px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-3.5 py-2 text-xs text-[color:var(--nyxo-text-muted)] transition duration-200 hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] disabled:opacity-50 sm:min-h-[40px]"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${isRefreshingEps ? 'animate-spin' : ''}`} />
               <span>{refreshNote || t(lang, 'تحديث الحلقات', 'Refresh Episodes')}</span>
@@ -202,7 +206,7 @@ export function ShowDetailView({
             <button
               type="button"
               onClick={() => setConfirmDelete(true)}
-              className="nyxo-ease inline-flex min-h-[40px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] px-4 py-2 text-xs text-[color:var(--nyxo-text-muted)] transition duration-200 hover:border-red-500/40 hover:text-red-300"
+              className="nyxo-ease inline-flex min-h-[44px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] px-4 py-2 text-xs text-[color:var(--nyxo-text-muted)] transition duration-200 hover:border-red-500/40 hover:text-red-300 sm:min-h-[40px]"
             >
               <Trash2 className="h-3.5 w-3.5" />
               <span>{t(lang, 'حذف من المكتبة', 'Remove')}</span>
@@ -212,14 +216,14 @@ export function ShowDetailView({
               <button
                 type="button"
                 onClick={() => onDeleteMedia(media.id)}
-                className="min-h-[40px] rounded-[var(--nyxo-radius-control)] bg-red-500 px-4 py-2 text-xs font-bold text-white transition hover:bg-red-400"
+                className="min-h-[44px] rounded-[var(--nyxo-radius-control)] bg-red-500 px-4 py-2 text-xs font-bold text-white transition hover:bg-red-400 sm:min-h-[40px]"
               >
                 {t(lang, 'تأكيد الحذف', 'Confirm Remove')}
               </button>
               <button
                 type="button"
                 onClick={() => setConfirmDelete(false)}
-                className="min-h-[40px] rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] px-4 py-2 text-xs text-[color:var(--nyxo-text-muted)] transition hover:bg-[color:var(--nyxo-surface-2)]"
+                className="min-h-[44px] rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] px-4 py-2 text-xs text-[color:var(--nyxo-text-muted)] transition hover:bg-[color:var(--nyxo-surface-2)] sm:min-h-[40px]"
               >
                 {t(lang, 'إلغاء', 'Cancel')}
               </button>
@@ -238,12 +242,18 @@ export function ShowDetailView({
               referrerPolicy="no-referrer"
               className="h-full w-full object-cover object-center opacity-35"
             />
-            <div className="absolute inset-0 bg-gradient-to-l from-[color:var(--nyxo-bg)] via-[color:var(--nyxo-bg)]/85 to-[color:var(--nyxo-bg)]/35" />
+            <div
+              className={
+                lang === 'ar'
+                  ? 'absolute inset-0 bg-gradient-to-l from-[color:var(--nyxo-bg)] via-[color:var(--nyxo-bg)]/85 to-[color:var(--nyxo-bg)]/35'
+                  : 'absolute inset-0 bg-gradient-to-r from-[color:var(--nyxo-bg)] via-[color:var(--nyxo-bg)]/85 to-[color:var(--nyxo-bg)]/35'
+              }
+            />
             <div className="absolute inset-0 bg-gradient-to-t from-[color:var(--nyxo-bg)] via-transparent to-[color:var(--nyxo-bg)]/50" />
           </div>
         )}
 
-        <div className="relative z-10 grid grid-cols-1 items-center gap-8 p-6 lg:grid-cols-12 lg:p-10">
+        <div className="relative z-10 grid grid-cols-1 items-center gap-6 p-5 sm:gap-8 sm:p-6 lg:grid-cols-12 lg:p-10">
           <div className="flex flex-col justify-between gap-6 lg:col-span-9">
             <div className="space-y-3.5">
               {media.logoUrl && !logoFailed ? (
@@ -308,7 +318,7 @@ export function ShowDetailView({
                   </>
                 )}
                 <span aria-hidden="true">·</span>
-                <span>{media.subtitleLanguage}</span>
+                <span>{translateSubtitleLanguageLabel(media.subtitleLanguage, lang)}</span>
                 {typeof media.order === 'number' && media.order > 0 && (
                   <>
                     <span aria-hidden="true">·</span>
@@ -347,7 +357,7 @@ export function ShowDetailView({
                       ? `${t(lang, 'متابعة المشاهدة', 'Continue')} · ${
                           lang === 'en'
                             ? formatPlaybackTime(media.lastPositionSeconds)
-                            : formatMinutesLabel(media.lastPositionSeconds)
+                            : formatMinutesLabel(media.lastPositionSeconds, lang)
                         }`
                       : `${t(lang, 'متابعة', 'Resume')} · ${t(lang, 'الحلقة', 'Ep')} ${resumeEpisode}`
                     : media.mediaType === 'movie'
@@ -365,7 +375,7 @@ export function ShowDetailView({
                     {t(lang, 'توقفت عند', 'Stopped at')}{' '}
                     {lang === 'en'
                       ? formatPlaybackTime(media.lastPositionSeconds)
-                      : formatMinutesLabel(media.lastPositionSeconds)}
+                      : formatMinutesLabel(media.lastPositionSeconds, lang)}
                   </span>
                 </span>
               )}
@@ -373,12 +383,13 @@ export function ShowDetailView({
           </div>
 
           <div className="lg:col-span-3">
-            <div className="mx-auto w-full max-w-[220px] overflow-hidden rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)] shadow-2xl lg:mr-auto lg:ml-0">
+            <div className="mx-auto w-full max-w-[200px] overflow-hidden rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)] shadow-2xl sm:max-w-[220px] lg:ms-auto lg:me-0">
               <div className="relative aspect-[2/3] w-full">
                 <MediaPoster
                   src={media.posterUrl}
                   alt={media.title}
                   mediaType={media.mediaType}
+                  lang={lang}
                   className="h-full w-full object-cover"
                 />
               </div>
@@ -493,7 +504,7 @@ export function ShowDetailView({
                     key={season.id}
                     type="button"
                     onClick={() => setActiveSeasonNum(season.seasonNumber)}
-                    className={`nyxo-ease min-h-[36px] rounded-[8px] px-3.5 py-1.5 text-xs font-semibold transition duration-150 whitespace-nowrap ${
+                    className={`nyxo-ease min-h-[42px] rounded-[8px] px-3.5 py-1.5 text-xs font-semibold transition duration-150 whitespace-nowrap sm:min-h-[36px] ${
                       isActive
                         ? 'bg-[color:var(--nyxo-text)] text-[color:var(--nyxo-bg)]'
                         : 'border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] text-[color:var(--nyxo-text-muted)] hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)]'
@@ -515,7 +526,7 @@ export function ShowDetailView({
 
           {isLoadingSeasons ? (
             <div className="flex items-center justify-center py-12 text-xs text-[color:var(--nyxo-text-muted)]">
-              <Loader2 className="ml-2 h-4 w-4 animate-spin text-[color:var(--nyxo-accent)]" />
+              <Loader2 className="me-2 h-4 w-4 animate-spin text-[color:var(--nyxo-accent)]" />
               <span>{t(lang, 'جاري تحميل قائمة الحلقات...', 'Loading episode list...')}</span>
             </div>
           ) : currentSeason ? (
@@ -534,7 +545,7 @@ export function ShowDetailView({
                     key={`${currentSeason.id}_ep_${ep.number}`}
                     type="button"
                     onClick={() => onWatchEpisode(currentSeason.seasonNumber, ep.number)}
-                    className={`nyxo-ease group flex items-center justify-between gap-4 rounded-[var(--nyxo-radius-card)] p-3 text-start transition duration-200 ${
+                    className={`nyxo-ease group flex min-h-[64px] items-center justify-between gap-3 rounded-[var(--nyxo-radius-card)] p-3 text-start transition duration-200 ${
                       isSavedPoint
                         ? 'bg-[color:var(--nyxo-surface-2)] ring-1 ring-white/40'
                         : isFutureEp
@@ -542,9 +553,9 @@ export function ShowDetailView({
                         : 'bg-[color:var(--nyxo-surface)]/75 hover:bg-[color:var(--nyxo-surface-2)]'
                     }`}
                   >
-                    <div className="flex min-w-0 items-center gap-3.5">
+                    <div className="flex min-w-0 flex-1 items-center gap-3">
                       {ep.thumbnail ? (
-                        <div className="relative aspect-video w-28 shrink-0 overflow-hidden rounded-[10px] bg-[color:var(--nyxo-surface-2)] ring-1 ring-white/10">
+                        <div className="relative aspect-video w-20 shrink-0 overflow-hidden rounded-[10px] bg-[color:var(--nyxo-surface-2)] ring-1 ring-white/10 sm:w-28">
                           <img
                             src={ep.thumbnail}
                             alt={ep.title}
@@ -558,12 +569,12 @@ export function ShowDetailView({
                           </div>
                         </div>
                       ) : (
-                        <div className="nyxo-ease flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-[color:var(--nyxo-surface-2)] font-mono-tabular text-sm font-bold text-[color:var(--nyxo-text-muted)] transition duration-200 group-hover:bg-[color:var(--nyxo-accent)] group-hover:text-[color:var(--nyxo-accent-fg)]">
+                        <div className="nyxo-ease flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[color:var(--nyxo-surface-2)] font-mono-tabular text-sm font-bold text-[color:var(--nyxo-text-muted)] transition duration-200 group-hover:bg-[color:var(--nyxo-accent)] group-hover:text-[color:var(--nyxo-accent-fg)] sm:h-12 sm:w-12">
                           {ep.number}
                         </div>
                       )}
                       <div className="min-w-0 space-y-1">
-                        <p className="truncate text-sm font-semibold text-[color:var(--nyxo-text)]">
+                        <p className="line-clamp-2 break-words text-sm font-semibold leading-snug text-[color:var(--nyxo-text)]">
                           {ep.title}
                         </p>
                         <p className="text-xs text-[color:var(--nyxo-text-muted)]">
@@ -571,11 +582,11 @@ export function ShowDetailView({
                             ? `${t(lang, 'متوقف عند', 'Stopped at')} ${formatPlaybackTime(media.lastPositionSeconds)}`
                             : isFutureEp
                             ? `${t(lang, 'تُعرض قريباً', 'Airing soon')} · ${ep.airDate}`
-                            : currentSeason.subtitleStatus}
+                            : translateSubtitleLanguageLabel(currentSeason.subtitleStatus, lang)}
                         </p>
                       </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-2.5 pl-1">
+                    <div className="flex shrink-0 items-center gap-2 ps-1 sm:gap-2.5">
                       <span className="font-mono-tabular text-xs text-[color:var(--nyxo-text-subtle)]">
                         {formatPlaybackTime(ep.durationSeconds || 1440)}
                       </span>
@@ -594,7 +605,7 @@ export function ShowDetailView({
       {/* Section 2: Related Movies Sub-Cards */}
       {movieSeasons.length > 0 && (
         <section className="space-y-4">
-          <div className="flex items-center justify-between border-b border-[color:var(--nyxo-border)] pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[color:var(--nyxo-border)] pb-3">
             <div className="flex items-center gap-2">
               <Film className="h-4 w-4 text-[color:var(--nyxo-accent)]" />
               <h2 className="text-base font-bold text-[color:var(--nyxo-text)]">
@@ -622,6 +633,7 @@ export function ShowDetailView({
                       src={thumb}
                       alt={mv.title}
                       mediaType="movie"
+                      lang={lang}
                       className="nyxo-ease h-full w-full object-cover transition duration-300 group-hover:scale-[1.04]"
                     />
                     <div className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 transition duration-200 group-hover:opacity-100">
@@ -649,7 +661,7 @@ export function ShowDetailView({
       {/* Section 3: Specials / OVAs Sub-Cards */}
       {specialSeasons.length > 0 && (
         <section className="space-y-4">
-          <div className="flex items-center justify-between border-b border-[color:var(--nyxo-border)] pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[color:var(--nyxo-border)] pb-3">
             <div className="flex items-center gap-2">
               <Clapperboard className="h-4 w-4 text-[color:var(--nyxo-accent)]" />
               <h2 className="text-base font-bold text-[color:var(--nyxo-text)]">
@@ -688,7 +700,7 @@ export function ShowDetailView({
                       </div>
                     )}
                     <div className="min-w-0">
-                      <p className="truncate text-xs font-bold text-[color:var(--nyxo-text)]">
+                      <p className="line-clamp-2 break-words text-xs font-bold leading-snug text-[color:var(--nyxo-text)]">
                         {sp.title}
                       </p>
                       <p className="mt-0.5 text-[11px] text-[color:var(--nyxo-text-muted)]">

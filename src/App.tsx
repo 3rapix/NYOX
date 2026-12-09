@@ -6,6 +6,7 @@ import {
   Film,
   Globe,
   Info,
+  Loader2,
   LogOut,
   Play,
   Plus,
@@ -32,13 +33,16 @@ import {
   appendRemainingSeasonsToLibrary,
   auth,
   bulkImportWatchlistTitles,
+  consumeGoogleRedirectResult,
   deleteLibraryMedia,
   enrichManualMediaInLibrary,
   extractFirestoreErrorDetails,
   fetchMediaSeasons,
+  mapGoogleAuthError,
   refreshFirebaseUserAndToken,
   saveDiscoveredMediaToLibrary,
   setLibraryWatchStatus,
+  signInWithGoogle,
   signOutUser,
   subscribeUserLibrary,
   swapLibraryOrders,
@@ -120,6 +124,8 @@ function getInitialWelcomeSeen(): boolean {
 
 export default function App() {
   const [lang, setLang] = useState<AppLang>(() => getSavedLang());
+  const langRef = useRef<AppLang>(lang);
+  langRef.current = lang;
   const [welcomeSeen, setWelcomeSeen] = useState<boolean>(() => getInitialWelcomeSeen());
 
   const [user, setUser] = useState<User | null>(null);
@@ -130,6 +136,14 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [authInitialMode, setAuthInitialMode] = useState<AuthTabMode>('signup');
   const [authNotice, setAuthNotice] = useState('');
+  const [pendingGoogleUser, setPendingGoogleUser] = useState<{
+    user: User;
+    intent: 'user' | 'admin';
+  } | null>(null);
+  const [accountGoogleLoading, setAccountGoogleLoading] = useState(false);
+  const accountGoogleLoadingRef = useRef(false);
+  accountGoogleLoadingRef.current = accountGoogleLoading;
+  const [accountGoogleError, setAccountGoogleError] = useState('');
 
   const [showAdminPanel, setShowAdminPanel] = useState(false);
   const [pendingOtpCount, setPendingOtpCount] = useState(0);
@@ -203,7 +217,7 @@ export default function App() {
     async (
       firebaseUser: User,
       options?: { preserveOnNetworkError?: boolean }
-    ): Promise<boolean> => {
+    ): Promise<{ restored: boolean; requiresAdminPin?: boolean; banned?: boolean }> => {
       try {
         const { user: freshUser, idToken } = await refreshFirebaseUserAndToken(firebaseUser);
         setUser(freshUser);
@@ -237,70 +251,112 @@ export default function App() {
           setReauthError('');
           upsertUserProfile(freshUser, '', '', resolvedRole === 'admin').then(reportProfileSyncFailure);
           setAuthReady(true);
-          return true;
+          return { restored: true };
         }
 
         if (options?.preserveOnNetworkError && !res.ok && !data) {
           setReauthError(
             t(
-              lang,
+              langRef.current,
               'تعذر الاتصال بالخادم لتجديد الجلسة. حاول مرة أخرى.',
               'Could not reach the server to restore your session. Please try again.'
             )
           );
-          return false;
+          return { restored: false };
         }
 
         clearApiSessionToken();
         setVerifiedSession(null);
 
-        if (data?.banned) {
+        if (data?.banned || data?.deleted) {
           setAuthNotice(
-            t(
-              lang,
-              'هذا الحساب موقوف من قِبل الإدارة.',
-              'This account has been suspended by the Admin.'
-            )
+            data?.deleted
+              ? t(
+                  langRef.current,
+                  'تم حذف هذا الحساب من قِبل الإدارة.',
+                  'This account has been deleted by Admin.'
+                )
+              : t(
+                  langRef.current,
+                  'هذا الحساب موقوف من قِبل الإدارة.',
+                  'This account has been suspended by the Admin.'
+                )
           );
           await signOutUser().catch(() => {});
           setAuthReady(true);
-          return false;
+          return { restored: false, banned: true };
         }
 
         if (data?.requiresAdminPin) {
           setAuthInitialMode('admin');
           setAuthNotice('');
-        } else {
-          setAuthInitialMode('returning');
-          setAuthNotice('');
+          return { restored: false, requiresAdminPin: true };
         }
-        return false;
+
+        setAuthInitialMode('returning');
+        setAuthNotice('');
+        return { restored: false };
       } catch {
         if (options?.preserveOnNetworkError) {
           setReauthError(
             t(
-              lang,
+              langRef.current,
               'تعذر الاتصال بالخادم لتجديد الجلسة. حاول مرة أخرى.',
               'Could not reach the server to restore your session. Please try again.'
             )
           );
-          return false;
+          return { restored: false };
         }
         clearApiSessionToken();
         setVerifiedSession(null);
-        return false;
+        return { restored: false };
       } finally {
         setAuthReady(true);
       }
     },
-    [lang]
+    []
   );
 
-  // Auth listener + Strict Server Session / Device Verification Handshake
+  // Auth listener + Google redirect completion + Strict Server Session / Device Verification Handshake
   useEffect(() => {
     let initialCheckDone = false;
+    let redirectOutcomeConsumed = false;
 
     const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
+      if (accountGoogleLoadingRef.current) {
+        setUser(firebaseUser);
+        return;
+      }
+
+      if (!redirectOutcomeConsumed) {
+        const redirectOutcome = await consumeGoogleRedirectResult();
+        redirectOutcomeConsumed = true;
+
+        if (redirectOutcome.status === 'error') {
+          const msg = mapGoogleAuthError(redirectOutcome.error, langRef.current);
+          handleCompleteWelcome();
+          setAuthInitialMode(redirectOutcome.intent === 'admin' ? 'admin' : 'returning');
+          setAuthNotice(msg);
+          if (firebaseUser) {
+            setAccountGoogleError(msg);
+          }
+        } else if (redirectOutcome.status === 'success') {
+          handleCompleteWelcome();
+          setUser(redirectOutcome.user);
+          initialCheckDone = true;
+          const result = await bootstrapServerSession(redirectOutcome.user);
+          if (!result.restored && !result.banned) {
+            const targetIntent = result.requiresAdminPin ? 'admin' : redirectOutcome.intent;
+            setAuthInitialMode(targetIntent === 'admin' ? 'admin' : 'returning');
+            setPendingGoogleUser({
+              user: redirectOutcome.user,
+              intent: targetIntent,
+            });
+          }
+          return;
+        }
+      }
+
       setUser(firebaseUser);
 
       if (!firebaseUser) {
@@ -471,6 +527,8 @@ export default function App() {
   const handleSignOut = useCallback(async () => {
     setAccountMenuOpen(false);
     setSignOutConfirmOpen(false);
+    setAccountGoogleError('');
+    setPendingGoogleUser(null);
     try {
       await apiFetch('/api/auth/logout', { method: 'POST' });
     } catch {
@@ -484,6 +542,62 @@ export default function App() {
     setWatchingTarget(null);
     await signOutUser().catch(() => {});
   }, []);
+
+  const handleAccountGoogleSignIn = useCallback(async () => {
+    if (accountGoogleLoadingRef.current) return;
+    accountGoogleLoadingRef.current = true;
+    setAccountGoogleLoading(true);
+    setAccountGoogleError('');
+    let safetyTimer: number | null = null;
+    try {
+      const flow = await signInWithGoogle();
+      if (flow.redirected) {
+        safetyTimer = window.setTimeout(() => {
+          accountGoogleLoadingRef.current = false;
+          setAccountGoogleLoading(false);
+        }, 10_000);
+        return;
+      }
+
+      const { user: freshUser } = await refreshFirebaseUserAndToken(flow.user);
+      const result = await bootstrapServerSession(freshUser);
+      if (result.restored) {
+        setAccountMenuOpen(false);
+        setAccountGoogleError('');
+        setLibraryError(null);
+        setLibraryRetryNonce((n) => n + 1);
+        return;
+      }
+
+      if (result.banned) {
+        setAccountMenuOpen(false);
+        setAuthNotice(
+          t(
+            langRef.current,
+            'هذا الحساب موقوف من قِبل الإدارة.',
+            'This account has been suspended by the Admin.'
+          )
+        );
+        return;
+      }
+
+      const nextIntent: 'user' | 'admin' = result.requiresAdminPin ? 'admin' : 'user';
+      clearApiSessionToken();
+      setVerifiedSession(null);
+      setAccountMenuOpen(false);
+      setAuthInitialMode(nextIntent === 'admin' ? 'admin' : 'returning');
+      setPendingGoogleUser({
+        user: freshUser,
+        intent: nextIntent,
+      });
+    } catch (err) {
+      if (safetyTimer !== null) window.clearTimeout(safetyTimer);
+      setAccountGoogleError(mapGoogleAuthError(err, langRef.current));
+    } finally {
+      accountGoogleLoadingRef.current = false;
+      setAccountGoogleLoading(false);
+    }
+  }, [bootstrapServerSession]);
 
   const isVerifiedAdmin = verifiedSession?.role === 'admin';
   const displayUsername =
@@ -1200,22 +1314,24 @@ export default function App() {
         onShowWelcome={handleReopenWelcome}
         initialMode={authInitialMode}
         initialNotice={authNotice}
+        pendingGoogleUser={pendingGoogleUser}
+        onClearPendingGoogleUser={() => setPendingGoogleUser(null)}
         onAuthenticated={handleAuthenticated}
       />
     );
   }
 
   return (
-    <div className="min-h-screen bg-[color:var(--nyxo-bg)] text-[color:var(--nyxo-text)]">
+    <div className="min-h-dvh overflow-x-clip bg-[color:var(--nyxo-bg)] text-[color:var(--nyxo-text)]">
       {/* Clean Top Navigation */}
       <header
         aria-hidden={sessionStatus === 'expired'}
         inert={sessionStatus === 'expired'}
-        className={`sticky top-0 z-40 border-b border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)]/90 backdrop-blur-xl transition-opacity ${
+        className={`sticky top-0 z-40 border-b border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)]/90 pt-[env(safe-area-inset-top)] backdrop-blur-xl transition-opacity ${
           sessionStatus === 'expired' ? 'pointer-events-none select-none opacity-35' : ''
         }`}
       >
-        <div className="mx-auto flex max-w-7xl items-center justify-between gap-2.5 px-3 py-2.5 sm:gap-8 sm:px-6 sm:py-3">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-3 py-2 sm:flex-nowrap sm:gap-8 sm:px-6 sm:py-3">
           {/* Zone 1: Brand Wordmark */}
           <button
             type="button"
@@ -1225,7 +1341,7 @@ export default function App() {
               setSelectedMediaId(null);
               setActiveSection('dashboard');
             }}
-            className="flex min-h-[40px] shrink-0 items-center"
+            className="order-1 flex min-h-[44px] shrink-0 items-center"
             aria-label="NYXO"
           >
             <img
@@ -1236,7 +1352,7 @@ export default function App() {
           </button>
 
           {/* Zone 2: Navigation Links + Admin Console Tab (Admin Only) */}
-          <nav className="flex min-w-0 flex-1 items-center gap-3 overflow-x-auto text-xs font-semibold text-[color:var(--nyxo-text-muted)] sm:flex-none sm:gap-6 sm:text-sm">
+          <nav className="order-3 flex w-full min-w-0 items-center gap-4 overflow-x-auto border-t border-[color:var(--nyxo-border)]/70 pt-1 text-xs font-semibold text-[color:var(--nyxo-text-muted)] sm:order-2 sm:w-auto sm:flex-none sm:gap-6 sm:border-t-0 sm:pt-0 sm:text-sm">
             <button
               type="button"
               onClick={() => {
@@ -1245,7 +1361,7 @@ export default function App() {
                 setSelectedMediaId(null);
                 setActiveSection('dashboard');
               }}
-              className={`nyxo-ease relative min-h-[40px] py-2 transition duration-200 hover:text-[color:var(--nyxo-text)] whitespace-nowrap shrink-0 ${
+              className={`nyxo-ease relative min-h-[44px] py-2 transition duration-200 hover:text-[color:var(--nyxo-text)] whitespace-nowrap shrink-0 sm:min-h-[40px] ${
                 !showAdminPanel && activeSection === 'dashboard' && !selectedMedia
                   ? 'text-[color:var(--nyxo-text)]'
                   : ''
@@ -1253,7 +1369,7 @@ export default function App() {
             >
               <span>{t(lang, 'الرئيسية', 'Dashboard')}</span>
               {!showAdminPanel && activeSection === 'dashboard' && !selectedMedia && (
-                <span className="absolute inset-x-0 -bottom-[13px] h-0.5 bg-[color:var(--nyxo-accent)]" />
+                <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[color:var(--nyxo-accent)] sm:-bottom-[13px]" />
               )}
             </button>
 
@@ -1265,7 +1381,7 @@ export default function App() {
                 setSelectedMediaId(null);
                 setActiveSection('watchlist');
               }}
-              className={`nyxo-ease relative flex min-h-[40px] items-center gap-1.5 py-2 transition duration-200 hover:text-[color:var(--nyxo-text)] whitespace-nowrap shrink-0 ${
+              className={`nyxo-ease relative flex min-h-[44px] items-center gap-1.5 py-2 transition duration-200 hover:text-[color:var(--nyxo-text)] whitespace-nowrap shrink-0 sm:min-h-[40px] ${
                 !showAdminPanel && activeSection === 'watchlist' && !selectedMedia
                   ? 'text-[color:var(--nyxo-text)]'
                   : ''
@@ -1278,7 +1394,7 @@ export default function App() {
                 </span>
               )}
               {!showAdminPanel && activeSection === 'watchlist' && !selectedMedia && (
-                <span className="absolute inset-x-0 -bottom-[13px] h-0.5 bg-[color:var(--nyxo-accent)]" />
+                <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[color:var(--nyxo-accent)] sm:-bottom-[13px]" />
               )}
             </button>
 
@@ -1290,7 +1406,7 @@ export default function App() {
                 setSelectedMediaId(null);
                 setActiveSection('library');
               }}
-              className={`nyxo-ease relative min-h-[40px] py-2 transition duration-200 hover:text-[color:var(--nyxo-text)] whitespace-nowrap shrink-0 ${
+              className={`nyxo-ease relative min-h-[44px] py-2 transition duration-200 hover:text-[color:var(--nyxo-text)] whitespace-nowrap shrink-0 sm:min-h-[40px] ${
                 !showAdminPanel && activeSection === 'library' && !selectedMedia
                   ? 'text-[color:var(--nyxo-text)]'
                   : ''
@@ -1298,7 +1414,7 @@ export default function App() {
             >
               <span>{t(lang, 'المكتبة', 'Library')}</span>
               {!showAdminPanel && activeSection === 'library' && !selectedMedia && (
-                <span className="absolute inset-x-0 -bottom-[13px] h-0.5 bg-[color:var(--nyxo-accent)]" />
+                <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[color:var(--nyxo-accent)] sm:-bottom-[13px]" />
               )}
             </button>
 
@@ -1310,7 +1426,7 @@ export default function App() {
                   setSelectedMediaId(null);
                   setShowAdminPanel(true);
                 }}
-                className={`nyxo-ease relative flex min-h-[40px] items-center gap-1.5 py-2 transition duration-200 hover:text-[color:var(--nyxo-text)] whitespace-nowrap shrink-0 ${
+                className={`nyxo-ease relative flex min-h-[44px] items-center gap-1.5 py-2 transition duration-200 hover:text-[color:var(--nyxo-text)] whitespace-nowrap shrink-0 sm:min-h-[40px] ${
                   showAdminPanel ? 'text-[color:var(--nyxo-text)]' : ''
                 }`}
               >
@@ -1322,19 +1438,19 @@ export default function App() {
                   </span>
                 )}
                 {showAdminPanel && (
-                  <span className="absolute inset-x-0 -bottom-[13px] h-0.5 bg-[color:var(--nyxo-accent)]" />
+                  <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[color:var(--nyxo-accent)] sm:-bottom-[13px]" />
                 )}
               </button>
             )}
           </nav>
 
           {/* Zone 3: Language Switcher + Primary CTA + Account Sign Out */}
-          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          <div className="order-2 flex shrink-0 items-center gap-1.5 sm:order-3 sm:gap-2">
             <button
               type="button"
               onClick={() => handleChangeLang(lang === 'ar' ? 'en' : 'ar')}
               title={t(lang, 'تغيير اللغة إلى الإنجليزية', 'Switch to Arabic')}
-              className="nyxo-ease inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-2.5 py-2 text-xs font-semibold text-[color:var(--nyxo-text-muted)] transition duration-200 hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] whitespace-nowrap sm:px-3"
+              className="nyxo-ease inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-2.5 py-2 text-xs font-semibold text-[color:var(--nyxo-text-muted)] transition duration-200 hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] whitespace-nowrap sm:min-h-[40px] sm:px-3"
             >
               <Globe className="h-3.5 w-3.5" />
               <span>{lang === 'ar' ? 'EN' : 'عربي'}</span>
@@ -1344,7 +1460,7 @@ export default function App() {
               type="button"
               onClick={() => setIsAddModalOpen(true)}
               aria-label={t(lang, 'أضف للمكتبة', 'Add to Library')}
-              className="nyxo-ease inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-3 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition duration-200 hover:bg-[color:var(--nyxo-accent-hover)] whitespace-nowrap sm:px-4"
+              className="nyxo-ease inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-3 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition duration-200 hover:bg-[color:var(--nyxo-accent-hover)] whitespace-nowrap sm:min-h-[40px] sm:px-4"
             >
               <Plus className="h-4 w-4" />
               <span className="hidden sm:inline">{t(lang, 'أضف للمكتبة', 'Add to Library')}</span>
@@ -1357,7 +1473,7 @@ export default function App() {
                 aria-haspopup="menu"
                 aria-expanded={accountMenuOpen}
                 aria-label={`${t(lang, 'حساب', 'Account')}: ${displayUsername}`}
-                className="nyxo-ease inline-flex min-h-[40px] shrink-0 items-center gap-2 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-3 py-2 text-xs text-[color:var(--nyxo-text-muted)] transition duration-200 hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] whitespace-nowrap"
+                className="nyxo-ease inline-flex min-h-[44px] shrink-0 items-center gap-2 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-3 py-2 text-xs text-[color:var(--nyxo-text-muted)] transition duration-200 hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] whitespace-nowrap sm:min-h-[40px]"
               >
                 <UserIcon className="h-3.5 w-3.5" />
                 <span className="hidden max-w-[100px] truncate sm:inline">{displayUsername}</span>
@@ -1371,7 +1487,7 @@ export default function App() {
               {accountMenuOpen && (
                 <div
                   role="menu"
-                  className={`absolute top-full z-50 mt-2 w-56 overflow-hidden rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-1.5 shadow-2xl ${
+                  className={`absolute top-full z-50 mt-2 w-64 max-w-[calc(100vw-1.5rem)] overflow-hidden rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-1.5 shadow-2xl ${
                     lang === 'ar' ? 'left-0' : 'right-0'
                   }`}
                 >
@@ -1388,11 +1504,59 @@ export default function App() {
                     <button
                       type="button"
                       role="menuitem"
+                      disabled={accountGoogleLoading}
+                      aria-busy={accountGoogleLoading}
+                      onClick={() => {
+                        void handleAccountGoogleSignIn();
+                      }}
+                      className="flex min-h-[40px] w-full items-center gap-2 rounded-[var(--nyxo-radius-control)] px-3 py-2 text-start text-xs font-medium text-[color:var(--nyxo-text-muted)] transition hover:bg-[color:var(--nyxo-surface-2)] hover:text-[color:var(--nyxo-text)] disabled:cursor-wait disabled:opacity-60"
+                    >
+                      {accountGoogleLoading ? (
+                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                      ) : (
+                        <svg className="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                          <path
+                            fill="#4285F4"
+                            d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                          />
+                          <path
+                            fill="#34A853"
+                            d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+                          />
+                          <path
+                            fill="#FBBC05"
+                            d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+                          />
+                          <path
+                            fill="#EA4335"
+                            d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+                          />
+                        </svg>
+                      )}
+                      <span className="leading-snug">
+                        {accountGoogleLoading
+                          ? t(lang, 'جاري الاتصال بحساب Google...', 'Signing in with Google...')
+                          : t(lang, 'تسجيل الدخول بحساب Google', 'Sign in with Google')}
+                      </span>
+                    </button>
+
+                    {accountGoogleError && (
+                      <div
+                        role="alert"
+                        className="mx-1 my-1.5 rounded-[var(--nyxo-radius-control)] border border-red-500/40 bg-red-950/50 px-2.5 py-2 text-[11px] leading-snug text-red-200"
+                      >
+                        {accountGoogleError}
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      role="menuitem"
                       onClick={() => {
                         handleChangeLang(lang === 'ar' ? 'en' : 'ar');
                         setAccountMenuOpen(false);
                       }}
-                      className="flex w-full items-center justify-between rounded-[var(--nyxo-radius-control)] px-3 py-2 text-xs font-medium text-[color:var(--nyxo-text-muted)] transition hover:bg-[color:var(--nyxo-surface-2)] hover:text-[color:var(--nyxo-text)]"
+                      className="flex min-h-[40px] w-full items-center justify-between rounded-[var(--nyxo-radius-control)] px-3 py-2 text-xs font-medium text-[color:var(--nyxo-text-muted)] transition hover:bg-[color:var(--nyxo-surface-2)] hover:text-[color:var(--nyxo-text)]"
                     >
                       <span className="inline-flex items-center gap-2">
                         <Globe className="h-3.5 w-3.5" />
@@ -1410,7 +1574,7 @@ export default function App() {
                         setAccountMenuOpen(false);
                         setSignOutConfirmOpen(true);
                       }}
-                      className="mt-0.5 flex w-full items-center gap-2 rounded-[var(--nyxo-radius-control)] px-3 py-2 text-xs font-semibold text-red-300 transition hover:bg-red-500/15 hover:text-red-200"
+                      className="mt-0.5 flex min-h-[40px] w-full items-center gap-2 rounded-[var(--nyxo-radius-control)] px-3 py-2 text-xs font-semibold text-red-300 transition hover:bg-red-500/15 hover:text-red-200"
                     >
                       <LogOut className="h-3.5 w-3.5" />
                       <span>{t(lang, 'تسجيل الخروج', 'Sign out')}</span>
@@ -1426,10 +1590,29 @@ export default function App() {
       <main
         aria-hidden={showAppExpiredModal}
         inert={showAppExpiredModal}
-        className={`mx-auto max-w-7xl px-4 py-8 sm:px-6 transition-opacity ${
+        className={`mx-auto max-w-7xl px-4 py-6 pb-[calc(1.5rem+env(safe-area-inset-bottom))] sm:px-6 sm:py-8 transition-opacity ${
           showAppExpiredModal ? 'pointer-events-none select-none opacity-35' : ''
         }`}
       >
+        {accountGoogleError && !accountMenuOpen && (
+          <div
+            role="alert"
+            className="mb-6 flex items-start justify-between gap-3 rounded-[var(--nyxo-radius-control)] border border-red-500/40 bg-red-950/40 px-4 py-3 text-xs leading-relaxed text-red-100"
+          >
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-300" />
+              <span>{accountGoogleError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAccountGoogleError('')}
+              aria-label={t(lang, 'إغلاق', 'Dismiss')}
+              className="rounded p-1 text-red-200 transition hover:bg-red-500/20 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
         {showAdminPanel && isVerifiedAdmin ? (
           <AdminPanel
             lang={lang}
@@ -1819,7 +2002,7 @@ export default function App() {
                 </div>
               );
             })() : (
-              <div className="grid grid-cols-2 gap-x-5 gap-y-8 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+              <div className="grid grid-cols-2 gap-x-3.5 gap-y-6 sm:grid-cols-3 sm:gap-x-5 sm:gap-y-8 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
                 {filteredLibrary.map((item) => {
                   const pct =
                     item.lastDurationSeconds > 0
@@ -1854,6 +2037,7 @@ export default function App() {
                             src={item.posterUrl}
                             alt={item.title}
                             mediaType={item.mediaType}
+                            lang={lang}
                             className="nyxo-ease h-full w-full object-cover transition duration-300 group-hover:scale-[1.04]"
                           />
                           <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/65 via-transparent to-transparent opacity-60 transition duration-200 group-hover:opacity-85" />
@@ -1876,8 +2060,8 @@ export default function App() {
                         </div>
 
                         {/* Unboxed Floating Typography Below Artwork */}
-                        <div className="space-y-1 pt-3">
-                          <h3 className="line-clamp-1 text-sm font-bold text-[color:var(--nyxo-text)] transition group-hover:text-white">
+                        <div className="space-y-1 pt-2.5 sm:pt-3">
+                          <h3 className="line-clamp-2 min-h-[2.5rem] break-words text-sm font-bold leading-snug text-[color:var(--nyxo-text)] transition group-hover:text-white">
                             {item.title}
                           </h3>
                           <p className="flex flex-wrap items-center gap-x-1.5 text-[11px] text-[color:var(--nyxo-text-muted)]">
@@ -2009,14 +2193,14 @@ export default function App() {
 
       {deleteConfirmItem && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] backdrop-blur-sm"
           role="dialog"
           aria-modal="true"
           aria-labelledby="delete-media-dialog-title"
           onClick={() => setDeleteConfirmItem(null)}
         >
           <div
-            className="w-full max-w-sm rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-6 shadow-2xl"
+            className="w-full max-w-sm rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-5 shadow-2xl sm:p-6"
             onClick={(e) => e.stopPropagation()}
           >
             <h3
@@ -2036,7 +2220,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setDeleteConfirmItem(null)}
-                className="min-h-[38px] rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface-2)] px-4 py-2 text-xs font-semibold text-[color:var(--nyxo-text-muted)] transition hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)]"
+                className="min-h-[44px] rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface-2)] px-4 py-2 text-xs font-semibold text-[color:var(--nyxo-text-muted)] transition hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] sm:min-h-[38px]"
               >
                 {t(lang, 'إلغاء', 'Cancel')}
               </button>
@@ -2047,7 +2231,7 @@ export default function App() {
                   setDeleteConfirmItem(null);
                   void handleDeleteMedia(targetId);
                 }}
-                className="min-h-[38px] rounded-[var(--nyxo-radius-control)] bg-red-500 px-4 py-2 text-xs font-bold text-white transition hover:bg-red-400"
+                className="min-h-[44px] rounded-[var(--nyxo-radius-control)] bg-red-500 px-4 py-2 text-xs font-bold text-white transition hover:bg-red-400 sm:min-h-[38px]"
               >
                 {t(lang, 'تأكيد الحذف', 'Confirm Remove')}
               </button>
@@ -2058,14 +2242,14 @@ export default function App() {
 
       {signOutConfirmOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] backdrop-blur-sm"
           role="dialog"
           aria-modal="true"
           aria-labelledby="signout-dialog-title"
           onClick={() => setSignOutConfirmOpen(false)}
         >
           <div
-            className="w-full max-w-sm rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-6 shadow-2xl"
+            className="w-full max-w-sm rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-5 shadow-2xl sm:p-6"
             onClick={(e) => e.stopPropagation()}
           >
             <h3
@@ -2085,7 +2269,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setSignOutConfirmOpen(false)}
-                className="min-h-[38px] rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface-2)] px-4 py-2 text-xs font-semibold text-[color:var(--nyxo-text-muted)] transition hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)]"
+                className="min-h-[44px] rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface-2)] px-4 py-2 text-xs font-semibold text-[color:var(--nyxo-text-muted)] transition hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] sm:min-h-[38px]"
               >
                 {t(lang, 'إلغاء', 'Cancel')}
               </button>
@@ -2094,7 +2278,7 @@ export default function App() {
                 onClick={() => {
                   void handleSignOut();
                 }}
-                className="min-h-[38px] rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-4 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)]"
+                className="min-h-[44px] rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-4 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] sm:min-h-[38px]"
               >
                 {t(lang, 'تسجيل الخروج', 'Sign out')}
               </button>
@@ -2107,12 +2291,12 @@ export default function App() {
         <div
           ref={appExpiredModalRef}
           tabIndex={-1}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm focus:outline-none"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] backdrop-blur-sm focus:outline-none"
           role="dialog"
           aria-modal="true"
           aria-labelledby="session-expired-dialog-title"
         >
-          <div className="w-full max-w-sm rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-6 text-center shadow-2xl">
+          <div className="w-full max-w-sm rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-5 text-center shadow-2xl sm:p-6">
             <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full border border-red-500/35 bg-red-950/35 text-red-200">
               <AlertCircle className="h-6 w-6" />
             </div>
@@ -2140,7 +2324,7 @@ export default function App() {
                 onClick={() => {
                   void handleReauthenticateSession();
                 }}
-                className="inline-flex min-h-[40px] items-center justify-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-6 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] disabled:opacity-60"
+                className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-6 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] disabled:opacity-60 sm:w-auto sm:min-h-[40px]"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${isReauthenticatingSession ? 'animate-spin' : ''}`} />
                 <span>

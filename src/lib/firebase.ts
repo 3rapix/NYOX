@@ -2,11 +2,13 @@ import { initializeApp } from 'firebase/app';
 import {
   createUserWithEmailAndPassword,
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile,
   type User,
@@ -32,6 +34,7 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { apiFetch } from './apiClient';
+import { t, toFriendlyErrorMessage, type AppLang } from './i18n';
 import type {
   DiscoveredMediaPayload,
   LibraryMedia,
@@ -312,16 +315,198 @@ export async function resetUserPassword(email: string): Promise<void> {
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-export async function signInAdminWithGoogle(): Promise<{
+const GOOGLE_REDIRECT_INTENT_KEY = 'nyxo_google_redirect_intent';
+
+export type GoogleRedirectOutcome =
+  | { status: 'none' }
+  | { status: 'success'; user: User; intent: 'user' | 'admin' }
+  | { status: 'error'; error: unknown; intent: 'user' | 'admin' };
+
+let cachedRedirectPromise: Promise<GoogleRedirectOutcome> | null = null;
+
+export function consumeGoogleRedirectResult(): Promise<GoogleRedirectOutcome> {
+  if (cachedRedirectPromise) return cachedRedirectPromise;
+  let savedIntent: 'user' | 'admin' = 'user';
+  try {
+    if (window.sessionStorage.getItem(GOOGLE_REDIRECT_INTENT_KEY) === 'admin') {
+      savedIntent = 'admin';
+    }
+  } catch {
+    // ignore sessionStorage read issues
+  }
+  cachedRedirectPromise = getRedirectResult(auth)
+    .then((res) => {
+      try {
+        window.sessionStorage.removeItem(GOOGLE_REDIRECT_INTENT_KEY);
+      } catch {
+        // ignore
+      }
+      if (res && res.user) {
+        return { status: 'success' as const, user: res.user, intent: savedIntent };
+      }
+      return { status: 'none' as const };
+    })
+    .catch((err) => {
+      try {
+        window.sessionStorage.removeItem(GOOGLE_REDIRECT_INTENT_KEY);
+      } catch {
+        // ignore
+      }
+      return { status: 'error' as const, error: err, intent: savedIntent };
+    });
+  return cachedRedirectPromise;
+}
+
+function shouldFallbackToRedirect(err: unknown): boolean {
+  const code =
+    err && typeof err === 'object' && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+  if (
+    code === 'auth/popup-blocked' ||
+    code === 'auth/operation-not-supported-in-this-environment' ||
+    code === 'auth/web-storage-unsupported'
+  ) {
+    return true;
+  }
+  return /popup[-_\s]?blocked|unable to open.*window|blocked a frame|window\.open/i.test(msg);
+}
+
+export function createCodedAuthError(code: string, message: string): Error & { code: string } {
+  const err = new Error(message) as Error & { code: string };
+  err.code = code;
+  return err;
+}
+
+export function mapGoogleAuthError(err: unknown, lang: AppLang): string {
+  const code =
+    err && typeof err === 'object' && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+
+  if (code === 'auth/popup-blocked') {
+    return t(
+      lang,
+      'منع المتصفح فتح نافذة Google المنبثقة. اسمح بالنوافذ المنبثقة وحاول مجدداً.',
+      'The browser blocked the Google sign-in popup. Allow popups and try again.'
+    );
+  }
+  if (code === 'auth/popup-closed-by-user') {
+    return t(
+      lang,
+      'تم إغلاق نافذة Google قبل إتمام تسجيل الدخول. حاول مرة أخرى.',
+      'The Google sign-in popup was closed before completing sign-in. Try again.'
+    );
+  }
+  if (code === 'auth/cancelled-popup-request') {
+    return t(
+      lang,
+      'تم إلغاء طلب تسجيل الدخول بحساب Google. حاول مجدداً.',
+      'The Google sign-in request was cancelled. Please try again.'
+    );
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return t(
+      lang,
+      'هذا النطاق غير مصرّح له بتسجيل الدخول عبر Google في إعدادات Firebase.',
+      'This domain is not authorized for Google sign-in.'
+    );
+  }
+  if (code === 'auth/network-request-failed') {
+    return t(
+      lang,
+      'تعذر الاتصال بخدمة Google بسبب خطأ في الشبكة. تحقق من اتصالك وحاول مجدداً.',
+      'Network error while connecting to Google. Check your connection and try again.'
+    );
+  }
+  if (code === 'auth/account-exists-with-different-credential') {
+    return t(
+      lang,
+      'هذا البريد مسجل بالفعل بطريقة دخول أخرى. استخدم طريقة الدخول الأصلية.',
+      'An account already exists with this email using a different sign-in method.'
+    );
+  }
+  if (code === 'auth/operation-not-allowed') {
+    return t(
+      lang,
+      'تسجيل الدخول بحساب Google غير مفعّل حالياً.',
+      'Google sign-in is not currently enabled.'
+    );
+  }
+  if (code === 'auth/user-disabled' || code === 'nyxo/account-banned') {
+    return t(
+      lang,
+      'هذا الحساب موقوف وغير مسموح له بالدخول.',
+      'This account has been suspended and is not allowed to sign in.'
+    );
+  }
+  if (code === 'nyxo/admin-not-allowed' || /غير مخوّل للإدارة|غير مصرح! بوابة الإدارة/i.test(msg)) {
+    return t(
+      lang,
+      'هذا الحساب غير مسموح له بالدخول إلى بوابة الإدارة.',
+      'This account is not allowed to access the Admin portal.'
+    );
+  }
+  if (code === 'nyxo/account-not-allowed') {
+    return t(
+      lang,
+      'هذا الحساب غير مسموح له بالدخول.',
+      'This account is not allowed to sign in.'
+    );
+  }
+  if (code === 'auth/too-many-requests') {
+    return t(
+      lang,
+      'محاولات كثيرة جداً. انتظر قليلاً ثم حاول مجدداً.',
+      'Too many attempts. Wait a moment and try again.'
+    );
+  }
+  return toFriendlyErrorMessage(
+    err,
+    lang,
+    'تعذر إتمام تسجيل الدخول بحساب Google. حاول مجدداً.',
+    'Google sign-in failed. Please try again.'
+  );
+}
+
+export type GoogleSignInFlowResult =
+  | { redirected: true }
+  | { redirected: false; user: User };
+
+export async function signInWithGooglePopupOrRedirect(
+  intent: 'user' | 'admin' = 'user'
+): Promise<GoogleSignInFlowResult> {
+  try {
+    const result = await signInWithPopup(auth, googleProvider);
+    return { redirected: false, user: result.user };
+  } catch (err) {
+    if (shouldFallbackToRedirect(err)) {
+      try {
+        window.sessionStorage.setItem(GOOGLE_REDIRECT_INTENT_KEY, intent);
+      } catch {
+        // ignore storage errors
+      }
+      await signInWithRedirect(auth, googleProvider);
+      return { redirected: true };
+    }
+    throw err;
+  }
+}
+
+export async function verifyAdminGoogleAccess(user: User): Promise<{
   user: User;
   pinConfigured: boolean;
 }> {
-  const result = await signInWithPopup(auth, googleProvider);
-  if (!result.user.emailVerified) {
-    await signOut(auth);
-    throw new Error('غير مصرح! بوابة الإدارة متاحة للأدمن فقط.');
+  if (!user.emailVerified) {
+    await signOut(auth).catch(() => {});
+    throw createCodedAuthError(
+      'nyxo/admin-not-allowed',
+      'This account is not allowed to access the Admin portal.'
+    );
   }
-  const idToken = await result.user.getIdToken();
+  const idToken = await user.getIdToken(true).catch(() => user.getIdToken());
   const res = await apiFetch('/api/admin/pin-status', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -329,16 +514,32 @@ export async function signInAdminWithGoogle(): Promise<{
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    await signOut(auth);
-    throw new Error(data?.error || 'غير مصرح! بوابة الإدارة متاحة للأدمن فقط.');
+    await signOut(auth).catch(() => {});
+    throw createCodedAuthError(
+      res.status === 403 ? 'nyxo/admin-not-allowed' : 'nyxo/server-error',
+      typeof data?.error === 'string' && data.error
+        ? data.error
+        : 'This account is not allowed to access the Admin portal.'
+    );
   }
-  await upsertUserProfile(result.user, '', '', true);
-  return { user: result.user, pinConfigured: Boolean(data?.configured) };
+  await upsertUserProfile(user, '', '', true);
+  return { user, pinConfigured: Boolean(data?.configured) };
 }
 
-export async function signInWithGoogle(): Promise<User> {
-  const res = await signInAdminWithGoogle();
-  return res.user;
+export async function signInAdminWithGoogle(): Promise<
+  | { redirected: true }
+  | { redirected: false; user: User; pinConfigured: boolean }
+> {
+  const flow = await signInWithGooglePopupOrRedirect('admin');
+  if (flow.redirected) {
+    return { redirected: true };
+  }
+  const verified = await verifyAdminGoogleAccess(flow.user);
+  return { redirected: false, user: verified.user, pinConfigured: verified.pinConfigured };
+}
+
+export async function signInWithGoogle(): Promise<GoogleSignInFlowResult> {
+  return signInWithGooglePopupOrRedirect('user');
 }
 
 export async function signOutUser(): Promise<void> {
@@ -563,9 +764,12 @@ export async function adminSyncUserApproval(
 ): Promise<void> {
   const path = `users/${targetUid}`;
   try {
+    const userRef = doc(db, 'users', targetUid);
+    const snap = await getDoc(userRef);
+    if (!snap.exists()) return;
     const cleanIds = trustedDeviceIds.slice(0, 20).map((s) => String(s).slice(0, 128));
     const cleanLabels = trustedDeviceLabels.slice(0, 20).map((s) => String(s).slice(0, 160));
-    await updateDoc(doc(db, 'users', targetUid), {
+    await updateDoc(userRef, {
       status,
       trustedDeviceCount: cleanIds.length,
       trustedDeviceIds: cleanIds,
@@ -574,6 +778,47 @@ export async function adminSyncUserApproval(
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function adminDeleteUserFirestore(targetUid: string): Promise<void> {
+  const cleanUid = sanitizeId(targetUid);
+  if (!cleanUid || cleanUid === auth.currentUser?.uid) {
+    throw new Error('Cannot delete current admin account');
+  }
+  const path = `users/${cleanUid}`;
+  try {
+    const refsToDelete: Array<ReturnType<typeof doc>> = [];
+    const libSnap = await getDocs(collection(db, 'users', cleanUid, 'library'));
+    for (const mediaDoc of libSnap.docs) {
+      const seasonsSnap = await getDocs(
+        collection(db, 'users', cleanUid, 'library', mediaDoc.id, 'seasons')
+      );
+      for (const sDoc of seasonsSnap.docs) {
+        refsToDelete.push(sDoc.ref);
+      }
+      refsToDelete.push(mediaDoc.ref);
+    }
+
+    const pendingSnap = await getDocs(
+      query(collection(db, 'pending_otps'), where('uid', '==', cleanUid))
+    );
+    for (const otpDoc of pendingSnap.docs) {
+      refsToDelete.push(otpDoc.ref);
+    }
+
+    refsToDelete.push(doc(db, 'users', cleanUid));
+
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < refsToDelete.length; i += CHUNK_SIZE) {
+      const batch = writeBatch(db);
+      for (const ref of refsToDelete.slice(i, i + CHUNK_SIZE)) {
+        batch.delete(ref);
+      }
+      await batch.commit();
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 

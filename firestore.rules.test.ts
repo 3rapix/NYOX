@@ -261,17 +261,27 @@ describe('Firestore security rules specification', () => {
     }
   });
 
-  it('requires email_verified == true in isVerifiedMember without synthetic domain pattern', () => {
-    const match = rulesText.match(/function isVerifiedMember\(\)\s*\{([\s\S]*?)\}/);
-    expect(match).not.toBeNull();
-    expect(match![1]).toContain('request.auth.token.email_verified == true');
-    expect(match![1]).not.toContain('users\\\\.nyxo\\\\.local');
+  it('requires email_verified == true for isAdmin and allows unverified Firebase accounts in isVerifiedMember', () => {
+    const adminMatch = rulesText.match(/function isAdmin\(\)\s*\{([\s\S]*?)\}/);
+    expect(adminMatch).not.toBeNull();
+    expect(adminMatch![1]).toContain('request.auth.token.email_verified == true');
+
+    const memberMatch = rulesText.match(/function isVerifiedMember\(\)\s*\{([\s\S]*?)\}/);
+    expect(memberMatch).not.toBeNull();
+    expect(memberMatch![1]).toContain('request.auth != null');
+    expect(memberMatch![1]).not.toContain('users\\\\.nyxo\\\\.local');
   });
 
   it('enforces default-deny catch-all and admin-only pending_otps / activity_logs reads', () => {
     expect(rulesText).toContain('allow read, write: if false;');
     expect(rulesText).toMatch(/match \/pending_otps\/\{otpId\}[\s\S]*?allow get:\s*if isValidId\(otpId\) && isAdmin\(\)/);
     expect(rulesText).toMatch(/match \/activity_logs\/\{logId\}[\s\S]*?allow list:\s*if isAdmin\(\)/);
+  });
+
+  it('allows admin-only deletion of non-admin users and their library subcollections while blocking self-delete', () => {
+    expect(rulesText).toMatch(/match \/users\/\{userId\}[\s\S]*?allow delete:\s*if isValidId\(userId\)[\s\S]*?isAdmin\(\)[\s\S]*?userId != request\.auth\.uid[\s\S]*?existing\(\)\.role != 'admin'/);
+    expect(rulesText).toMatch(/match \/library\/\{mediaId\}[\s\S]*?allow delete:\s*if isValidId\(userId\) && isValidId\(mediaId\) && \(isOwnerNotBanned\(userId\) \|\| isAdmin\(\)\)/);
+    expect(rulesText).toMatch(/match \/seasons\/\{seasonId\}[\s\S]*?allow delete:\s*if isValidId\(userId\) && isValidId\(mediaId\) && isValidId\(seasonId\) && \(isOwnerNotBanned\(userId\) \|\| isAdmin\(\)\)/);
   });
 
   it('validates watchlist status, order bounds, and timestamp integrity on LibraryMedia', () => {

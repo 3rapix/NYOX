@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../lib/apiClient';
 import {
+  adminDeleteUserFirestore,
   adminSyncUserApproval,
   auth,
   deletePendingOtpAdmin,
@@ -31,7 +32,7 @@ import {
   type PendingOtpRecord,
   type UserProfileRecord,
 } from '../lib/firebase';
-import { t, type AppLang } from '../lib/i18n';
+import { mediaTypeLabelTranslated, t, toFriendlyErrorMessage, type AppLang } from '../lib/i18n';
 import type { LibraryMedia } from '../types/media';
 
 interface PendingOtpItem {
@@ -86,6 +87,29 @@ interface AdminPanelProps {
   onCloseToLibrary: () => void;
 }
 
+interface MergedUserItem {
+  uid: string;
+  username: string;
+  role: 'user' | 'admin';
+  status: 'pending' | 'approved' | 'banned';
+  trustedDevices: ServerUserItem['trustedDevices'];
+  currentWatchingTitle?: string;
+  currentWatchingMeta?: string;
+  lastSeenAt?: number;
+}
+
+type PendingAdminConfirm =
+  | {
+      kind: 'revoke_device';
+      user: MergedUserItem;
+      deviceId: string;
+      deviceLabel: string;
+    }
+  | {
+      kind: 'ban_user' | 'unban_user' | 'delete_user';
+      user: MergedUserItem;
+    };
+
 type AdminTab = 'otp' | 'users' | 'logs';
 
 export function AdminPanel({
@@ -115,6 +139,12 @@ export function AdminPanel({
   const [copiedId, setCopiedId] = useState<string>('');
   const [actionBusyId, setActionBusyId] = useState<string>('');
   const [logFilter, setLogFilter] = useState<'all' | 'errors' | 'security' | 'watching'>('all');
+  const [confirmAction, setConfirmAction] = useState<PendingAdminConfirm | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [adminNotice, setAdminNotice] = useState<{
+    kind: 'success' | 'error';
+    text: string;
+  } | null>(null);
 
   const [inspectingUser, setInspectingUser] = useState<{
     uid: string;
@@ -215,19 +245,7 @@ export function AdminPanel({
 
   // Merge Firestore user profile state with live Server Vault device/OTP state
   const mergedUsers = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        uid: string;
-        username: string;
-        role: 'user' | 'admin';
-        status: 'pending' | 'approved' | 'banned';
-        trustedDevices: ServerUserItem['trustedDevices'];
-        currentWatchingTitle?: string;
-        currentWatchingMeta?: string;
-        lastSeenAt?: number;
-      }
-    >();
+    const map = new Map<string, MergedUserItem>();
 
     for (const fsU of firestoreUsers) {
       map.set(fsU.uid, {
@@ -325,6 +343,9 @@ export function AdminPanel({
           'injection_blocked',
           'device_revoked',
           'user_banned',
+          'user_unbanned',
+          'user_approved',
+          'user_deleted',
         ].includes(item.eventType);
       }
       return item.eventType === 'watching';
@@ -405,51 +426,232 @@ export function AdminPanel({
   };
 
   const handleSetUserStatus = async (
-    targetUser: (typeof mergedUsers)[number],
+    targetUser: MergedUserItem,
     nextStatus: 'approved' | 'banned'
-  ) => {
+  ): Promise<boolean> => {
     setActionBusyId(targetUser.uid);
+    setAdminNotice(null);
     try {
-      await apiFetch('/api/admin/users/status', {
+      const res = await apiFetch('/api/admin/users/status', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ uid: targetUser.uid, status: nextStatus }),
+        body: JSON.stringify({
+          uid: targetUser.uid,
+          status: nextStatus,
+          username: targetUser.username,
+          role: targetUser.role,
+          trustedDevices: targetUser.trustedDevices,
+        }),
       });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setAdminNotice({
+          kind: 'error',
+          text: toFriendlyErrorMessage(
+            data?.error,
+            lang,
+            'تعذر تحديث حالة المستخدم.',
+            'Failed to update user status.'
+          ),
+        });
+        return false;
+      }
       await adminSyncUserApproval(
         targetUser.uid,
         nextStatus,
         targetUser.trustedDevices.map((d) => d.deviceId),
         targetUser.trustedDevices.map((d) => d.label)
-      ).catch(() => {});
+      );
       await loadOverview();
+      setAdminNotice({
+        kind: 'success',
+        text:
+          nextStatus === 'banned'
+            ? t(
+                lang,
+                `تم حظر @${targetUser.username} وإيقاف جلساته النشطة.`,
+                `Banned @${targetUser.username} and terminated active sessions.`
+              )
+            : t(
+                lang,
+                `تمت إزالة @${targetUser.username} من المحظورين وتفعيل حسابه.`,
+                `Removed @${targetUser.username} from banned list and restored access.`
+              ),
+      });
+      return true;
+    } catch (err) {
+      setAdminNotice({
+        kind: 'error',
+        text: toFriendlyErrorMessage(
+          err,
+          lang,
+          'تعذر تحديث حالة المستخدم.',
+          'Failed to update user status.'
+        ),
+      });
+      return false;
     } finally {
       setActionBusyId('');
     }
   };
 
   const handleRevokeDevice = async (
-    targetUser: (typeof mergedUsers)[number],
-    deviceId: string
-  ) => {
+    targetUser: MergedUserItem,
+    deviceId: string,
+    deviceLabel: string
+  ): Promise<boolean> => {
     setActionBusyId(`${targetUser.uid}_${deviceId}`);
+    setAdminNotice(null);
     try {
-      await apiFetch('/api/admin/devices/revoke', {
+      const res = await apiFetch('/api/admin/devices/revoke', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ uid: targetUser.uid, deviceId }),
+        body: JSON.stringify({
+          uid: targetUser.uid,
+          deviceId,
+          username: targetUser.username,
+          role: targetUser.role,
+          trustedDevices: targetUser.trustedDevices,
+        }),
       });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setAdminNotice({
+          kind: 'error',
+          text: toFriendlyErrorMessage(
+            data?.error,
+            lang,
+            'تعذر سحب صلاحية الجهاز.',
+            'Failed to revoke device.'
+          ),
+        });
+        return false;
+      }
       const remaining = targetUser.trustedDevices.filter((d) => d.deviceId !== deviceId);
       await adminSyncUserApproval(
         targetUser.uid,
         targetUser.status,
         remaining.map((d) => d.deviceId),
         remaining.map((d) => d.label)
-      ).catch(() => {});
+      );
       await loadOverview();
+      setAdminNotice({
+        kind: 'success',
+        text: t(
+          lang,
+          `تم سحب الجهاز (${deviceLabel}) من @${targetUser.username} وتسجيل خروجه فوراً.`,
+          `Revoked device (${deviceLabel}) from @${targetUser.username} and signed it out.`
+        ),
+      });
+      return true;
+    } catch (err) {
+      setAdminNotice({
+        kind: 'error',
+        text: toFriendlyErrorMessage(
+          err,
+          lang,
+          'تعذر سحب صلاحية الجهاز.',
+          'Failed to revoke device.'
+        ),
+      });
+      return false;
     } finally {
       setActionBusyId('');
     }
   };
+
+  const handleDeleteUser = async (targetUser: MergedUserItem): Promise<boolean> => {
+    setActionBusyId(targetUser.uid);
+    setAdminNotice(null);
+    try {
+      const res = await apiFetch('/api/admin/users/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          uid: targetUser.uid,
+          username: targetUser.username,
+          role: targetUser.role,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setAdminNotice({
+          kind: 'error',
+          text: toFriendlyErrorMessage(
+            data?.error,
+            lang,
+            'تعذر حذف المستخدم.',
+            'Failed to delete user.'
+          ),
+        });
+        return false;
+      }
+      await adminDeleteUserFirestore(targetUser.uid);
+      if (inspectingUser?.uid === targetUser.uid) {
+        setInspectingUser(null);
+      }
+      await loadOverview();
+      setAdminNotice({
+        kind: 'success',
+        text: t(
+          lang,
+          `تم حذف المستخدم @${targetUser.username} وجميع بياناته وجلساته نهائياً.`,
+          `Permanently deleted @${targetUser.username}, their library, and all active sessions.`
+        ),
+      });
+      return true;
+    } catch (err) {
+      setAdminNotice({
+        kind: 'error',
+        text: toFriendlyErrorMessage(
+          err,
+          lang,
+          'تعذر حذف المستخدم بالكامل.',
+          'Failed to delete user completely.'
+        ),
+      });
+      return false;
+    } finally {
+      setActionBusyId('');
+    }
+  };
+
+  const handleConfirmPendingAction = async () => {
+    if (!confirmAction || confirmBusy) return;
+    setConfirmBusy(true);
+    try {
+      let ok = false;
+      if (confirmAction.kind === 'revoke_device') {
+        ok = await handleRevokeDevice(
+          confirmAction.user,
+          confirmAction.deviceId,
+          confirmAction.deviceLabel
+        );
+      } else if (confirmAction.kind === 'ban_user') {
+        ok = await handleSetUserStatus(confirmAction.user, 'banned');
+      } else if (confirmAction.kind === 'unban_user') {
+        ok = await handleSetUserStatus(confirmAction.user, 'approved');
+      } else if (confirmAction.kind === 'delete_user') {
+        ok = await handleDeleteUser(confirmAction.user);
+      }
+      if (ok || !confirmBusy) {
+        setConfirmAction(null);
+      }
+    } finally {
+      setConfirmBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!confirmAction) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !confirmBusy) {
+        setConfirmAction(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [confirmAction, confirmBusy]);
 
   const handleInspectLibrary = async (uid: string, username: string) => {
     setInspectingUser({ uid, username, items: [], loading: true });
@@ -462,6 +664,18 @@ export function AdminPanel({
   };
 
   const handleSaveTelegram = async (testSend: boolean) => {
+    const cleanToken = tgBotToken.trim();
+    const cleanChat = tgChatId.trim();
+    if (!cleanChat || (!telegramConfigured && !cleanToken)) {
+      setTgFeedback(
+        t(
+          lang,
+          'أدخل Bot Token و Chat ID أولاً.',
+          'Enter both Bot Token and Chat ID first.'
+        )
+      );
+      return;
+    }
     setTgBusy(true);
     setTgFeedback('');
     try {
@@ -469,19 +683,26 @@ export function AdminPanel({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          botToken: tgBotToken.trim(),
-          chatId: tgChatId.trim(),
+          botToken: cleanToken,
+          chatId: cleanChat,
           test: testSend,
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setTgFeedback(data.error || t(lang, 'فشل الحفظ.', 'Failed to save.'));
+        setTgFeedback(
+          toFriendlyErrorMessage(data.error, lang, 'فشل الحفظ.', 'Failed to save.')
+        );
         return;
       }
       if (testSend && data.ok === false) {
         setTgFeedback(
-          `${t(lang, 'تم الحفظ لكن فشل إرسال رسالة الاختبار:', 'Saved, but test message failed:')} ${data.error || ''}`
+          `${t(lang, 'تم الحفظ لكن فشل إرسال رسالة الاختبار:', 'Saved, but test message failed:')} ${toFriendlyErrorMessage(
+            data.error,
+            lang,
+            'تعذر الإرسال على تيليجرام.',
+            'Telegram delivery failed.'
+          )}`
         );
       } else {
         setTgFeedback(
@@ -518,9 +739,9 @@ export function AdminPanel({
   return (
     <div className="space-y-6">
       {/* Header Banner */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-5">
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-4 sm:p-5">
         <div className="flex items-center gap-3">
-          <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)] text-white">
+          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)] text-white">
             <ShieldCheck className="h-5 w-5" />
           </div>
           <div>
@@ -543,7 +764,7 @@ export function AdminPanel({
               type="button"
               disabled={exportBusy}
               onClick={handleDownloadCleanProject}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-bg)] px-3.5 py-1.5 text-xs font-semibold text-white transition hover:border-white disabled:opacity-50"
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-bg)] px-3.5 py-1.5 text-xs font-semibold text-white transition hover:border-white disabled:opacity-50 sm:min-h-[38px]"
             >
               {exportBusy ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -556,7 +777,7 @@ export function AdminPanel({
           <button
             type="button"
             onClick={loadOverview}
-            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] px-3.5 py-1.5 text-xs font-semibold text-[color:var(--nyxo-text-muted)] transition hover:border-[color:var(--nyxo-border-strong)] hover:text-white"
+            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] px-3.5 py-1.5 text-xs font-semibold text-[color:var(--nyxo-text-muted)] transition hover:border-[color:var(--nyxo-border-strong)] hover:text-white sm:min-h-[38px]"
           >
             <RefreshCw className="h-3.5 w-3.5" />
             <span>{t(lang, 'تحديث', 'Refresh')}</span>
@@ -564,7 +785,7 @@ export function AdminPanel({
           <button
             type="button"
             onClick={onCloseToLibrary}
-            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-4 py-1.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)]"
+            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-4 py-1.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] sm:min-h-[38px]"
           >
             <Film className="h-3.5 w-3.5" />
             <span>{t(lang, 'رجوع للمكتبة والمشاهدة', 'Back to Library & Watch')}</span>
@@ -633,7 +854,14 @@ export function AdminPanel({
         </div>
 
         {showTgEditor && (
-          <div className="rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-4 text-xs">
+          <form
+            noValidate
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleSaveTelegram(true);
+            }}
+            className="rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-4 text-xs"
+          >
             <p className="mb-3 font-bold text-white">
               {t(
                 lang,
@@ -646,15 +874,25 @@ export function AdminPanel({
                 type="password"
                 dir="ltr"
                 value={tgBotToken}
-                onChange={(e) => setTgBotToken(e.target.value)}
-                placeholder={telegramConfigured ? 'Bot Token (اتركه فارغاً للإبقاء على الحالي)' : 'Telegram Bot Token'}
+                onChange={(e) => {
+                  setTgBotToken(e.target.value);
+                  if (tgFeedback) setTgFeedback('');
+                }}
+                placeholder={
+                  telegramConfigured
+                    ? t(lang, 'Bot Token (اتركه فارغاً للإبقاء على الحالي)', 'Bot Token (leave blank to keep current)')
+                    : 'Telegram Bot Token'
+                }
                 className="min-h-[38px] rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] px-3 text-xs text-white outline-none focus:border-white"
               />
               <input
                 type="text"
                 dir="ltr"
                 value={tgChatId}
-                onChange={(e) => setTgChatId(e.target.value)}
+                onChange={(e) => {
+                  setTgChatId(e.target.value);
+                  if (tgFeedback) setTgFeedback('');
+                }}
                 placeholder={telegramChatMasked ? `Chat ID (${telegramChatMasked})` : 'Telegram Chat ID'}
                 className="min-h-[38px] rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] px-3 text-xs text-white outline-none focus:border-white"
               />
@@ -664,9 +902,8 @@ export function AdminPanel({
             )}
             <div className="mt-3 flex flex-wrap items-center gap-2">
               <button
-                type="button"
+                type="submit"
                 disabled={tgBusy}
-                onClick={() => handleSaveTelegram(true)}
                 className="inline-flex min-h-[36px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] bg-white px-3.5 py-1.5 text-xs font-bold text-black transition hover:bg-neutral-200 disabled:opacity-50"
               >
                 {t(lang, 'حفظ واختبار الإرسال', 'Save & Test Alert')}
@@ -682,7 +919,7 @@ export function AdminPanel({
                 </button>
               )}
             </div>
-          </div>
+          </form>
         )}
       </div>
 
@@ -737,7 +974,7 @@ export function AdminPanel({
 
       {loading ? (
         <div className="flex items-center justify-center py-16 text-xs text-[color:var(--nyxo-text-muted)]">
-          <Loader2 className="ml-2 h-5 w-5 animate-spin text-white" />
+          <Loader2 className="me-2 h-5 w-5 animate-spin text-white" />
           <span>{t(lang, 'جاري تحميل بيانات المراقبة...', 'Loading Admin telemetry...')}</span>
         </div>
       ) : activeTab === 'otp' ? (
@@ -764,7 +1001,7 @@ export function AdminPanel({
               return (
                 <div
                   key={item.challengeId}
-                  className="flex flex-col justify-between gap-4 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-5 shadow-lg"
+                  className="flex flex-col justify-between gap-4 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-4 shadow-lg sm:p-5"
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div>
@@ -781,7 +1018,7 @@ export function AdminPanel({
                       </p>
                     </div>
 
-                    <div className="text-left">
+                    <div className="text-end">
                       <span
                         dir="ltr"
                         className={`font-mono-tabular text-lg font-black ${
@@ -796,17 +1033,17 @@ export function AdminPanel({
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between gap-3 rounded-[var(--nyxo-radius-control)] border border-white/20 bg-[color:var(--nyxo-bg)] px-4 py-3">
+                  <div className="flex items-center justify-between gap-3 rounded-[var(--nyxo-radius-control)] border border-white/20 bg-[color:var(--nyxo-bg)] px-3.5 py-3 sm:px-4">
                     <span
                       dir="ltr"
-                      className="font-mono-tabular text-2xl font-black tracking-[0.35em] text-white"
+                      className="font-mono-tabular text-xl font-black tracking-[0.22em] text-white sm:text-2xl sm:tracking-[0.35em]"
                     >
                       {item.code}
                     </span>
                     <button
                       type="button"
                       onClick={() => handleCopyOtp(item.challengeId, item.code)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 text-xs font-bold text-black transition hover:bg-neutral-200"
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 text-xs font-bold text-black transition hover:bg-neutral-200 sm:min-h-0"
                     >
                       {copiedId === item.challengeId ? (
                         <>
@@ -882,7 +1119,7 @@ export function AdminPanel({
                     >
                       <p className="truncate font-bold text-white">{m.title}</p>
                       <p className="mt-0.5 text-[11px] text-[color:var(--nyxo-text-muted)]">
-                        {m.mediaType} · {m.year}
+                        {mediaTypeLabelTranslated(m.mediaType, lang)} · {m.year}
                         {m.lastPositionSeconds > 5
                           ? ` · S${m.lastWatchedSeason}E${m.lastWatchedEpisode}`
                           : ''}
@@ -891,6 +1128,27 @@ export function AdminPanel({
                   ))}
                 </div>
               )}
+            </div>
+          )}
+
+          {adminNotice && (
+            <div
+              role={adminNotice.kind === 'error' ? 'alert' : 'status'}
+              className={`flex items-center justify-between gap-3 rounded-[var(--nyxo-radius-control)] border px-4 py-3 text-xs font-medium ${
+                adminNotice.kind === 'error'
+                  ? 'border-red-500/40 bg-red-950/40 text-red-100'
+                  : 'border-emerald-500/35 bg-emerald-950/35 text-emerald-100'
+              }`}
+            >
+              <span>{adminNotice.text}</span>
+              <button
+                type="button"
+                onClick={() => setAdminNotice(null)}
+                aria-label={t(lang, 'إغلاق التنبيه', 'Dismiss notice')}
+                className="rounded p-1 opacity-75 hover:opacity-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
           )}
 
@@ -908,7 +1166,13 @@ export function AdminPanel({
                         <span className="text-sm font-extrabold text-white" dir="ltr">
                           @{u.username}
                         </span>
-                        <span className="rounded-md border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-bg)] px-2 py-0.5 text-[10px] font-bold text-[color:var(--nyxo-text-muted)]">
+                        <span
+                          className={`rounded-md border px-2 py-0.5 text-[10px] font-bold ${
+                            u.status === 'banned'
+                              ? 'border-red-500/40 bg-red-950/40 text-red-200'
+                              : 'border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-bg)] text-[color:var(--nyxo-text-muted)]'
+                          }`}
+                        >
                           {u.role === 'admin'
                             ? 'ADMIN'
                             : u.status === 'approved'
@@ -935,7 +1199,7 @@ export function AdminPanel({
                         <button
                           type="button"
                           onClick={() => handleInspectLibrary(u.uid, u.username)}
-                          className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] px-3 py-1 text-xs font-semibold text-[color:var(--nyxo-text)] hover:border-white"
+                          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] px-3 py-1 text-xs font-semibold text-[color:var(--nyxo-text)] hover:border-white sm:min-h-[34px]"
                         >
                           <Eye className="h-3.5 w-3.5" />
                           <span>{t(lang, 'عرض مكتبته', 'Library')}</span>
@@ -944,8 +1208,10 @@ export function AdminPanel({
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() => handleSetUserStatus(u, 'approved')}
-                            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-white px-3 py-1 text-xs font-bold text-black hover:bg-neutral-200"
+                            onClick={() =>
+                              setConfirmAction({ kind: 'unban_user', user: u })
+                            }
+                            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg bg-white px-3 py-1 text-xs font-bold text-black hover:bg-neutral-200 disabled:opacity-50 sm:min-h-[34px]"
                           >
                             <CheckCircle2 className="h-3.5 w-3.5" />
                             <span>{t(lang, 'فك الحظر', 'Unban')}</span>
@@ -954,13 +1220,26 @@ export function AdminPanel({
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() => handleSetUserStatus(u, 'banned')}
-                            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-red-500/35 bg-red-950/35 px-3 py-1 text-xs font-semibold text-red-200 hover:bg-red-900/50"
+                            onClick={() =>
+                              setConfirmAction({ kind: 'ban_user', user: u })
+                            }
+                            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-red-500/35 bg-red-950/35 px-3 py-1 text-xs font-semibold text-red-200 hover:bg-red-900/50 disabled:opacity-50 sm:min-h-[34px]"
                           >
                             <Ban className="h-3.5 w-3.5" />
                             <span>{t(lang, 'حظر الحساب', 'Ban')}</span>
                           </button>
                         )}
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            setConfirmAction({ kind: 'delete_user', user: u })
+                          }
+                          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-red-500/45 bg-red-950/55 px-3 py-1 text-xs font-semibold text-red-100 hover:bg-red-900/70 disabled:opacity-50 sm:min-h-[34px]"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>{t(lang, 'حذف المستخدم', 'Delete')}</span>
+                        </button>
                       </div>
                     )}
                   </div>
@@ -990,11 +1269,23 @@ export function AdminPanel({
                               <button
                                 type="button"
                                 disabled={actionBusyId === `${u.uid}_${dev.deviceId}`}
-                                onClick={() => handleRevokeDevice(u, dev.deviceId)}
+                                onClick={() =>
+                                  setConfirmAction({
+                                    kind: 'revoke_device',
+                                    user: u,
+                                    deviceId: dev.deviceId,
+                                    deviceLabel: dev.label,
+                                  })
+                                }
                                 title={t(lang, 'طرد هذا الجهاز وإلغاء الثقة', 'Kick & revoke this device')}
-                                className="rounded p-1 text-red-300 transition hover:bg-red-500/20"
+                                aria-label={t(
+                                  lang,
+                                  `إلغاء صلاحية الجهاز ${dev.label}`,
+                                  `Revoke device ${dev.label}`
+                                )}
+                                className="flex h-9 w-9 items-center justify-center rounded text-red-300 transition hover:bg-red-500/20 disabled:opacity-50 sm:h-auto sm:w-auto sm:p-1"
                               >
-                                <Trash2 className="h-3 w-3" />
+                                <Trash2 className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
                               </button>
                             )}
                           </div>
@@ -1069,6 +1360,93 @@ export function AdminPanel({
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {confirmAction && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+          onClick={() => {
+            if (!confirmBusy) setConfirmAction(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="admin-confirm-title"
+            className="w-full max-w-md rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2 id="admin-confirm-title" className="text-base font-extrabold text-white">
+              {confirmAction.kind === 'revoke_device'
+                ? t(lang, 'تأكيد سحب صلاحية الجهاز', 'Confirm Device Revocation')
+                : confirmAction.kind === 'unban_user'
+                ? t(lang, 'تأكيد إلغاء حظر المستخدم', 'Confirm Unban User')
+                : confirmAction.kind === 'ban_user'
+                ? t(lang, 'تأكيد حظر المستخدم', 'Confirm Ban User')
+                : t(lang, 'تأكيد حذف المستخدم نهائياً', 'Confirm Permanent User Deletion')}
+            </h2>
+
+            <p className="mt-2.5 text-xs leading-relaxed text-[color:var(--nyxo-text-muted)]">
+              {confirmAction.kind === 'revoke_device' ? (
+                t(
+                  lang,
+                  `هل تريد سحب الجهاز "${confirmAction.deviceLabel}" (${confirmAction.deviceId.slice(0, 10)}) من حساب @${confirmAction.user.username}؟ سيتم تسجيل خروج هذا الجهاز فوراً ولن يتمكن من الدخول مجدداً إلا بكود OTP جديد.`,
+                  `Revoke device "${confirmAction.deviceLabel}" (${confirmAction.deviceId.slice(0, 10)}) from @${confirmAction.user.username}? This device will be signed out immediately and must verify a new OTP on next sign-in.`
+                )
+              ) : confirmAction.kind === 'unban_user' ? (
+                t(
+                  lang,
+                  `هل تريد إزالة @${confirmAction.user.username} من قائمة المحظورين وإعادة تفعيل حسابه؟`,
+                  `Remove @${confirmAction.user.username} from the banned list and restore account access?`
+                )
+              ) : confirmAction.kind === 'ban_user' ? (
+                t(
+                  lang,
+                  `هل تريد حظر @${confirmAction.user.username}؟ سيتم إيقاف جميع جلساته النشطة ومنعه من تسجيل الدخول.`,
+                  `Ban @${confirmAction.user.username}? All active sessions will be terminated and future sign-ins blocked.`
+                )
+              ) : (
+                t(
+                  lang,
+                  `هل تريد حذف حساب @${confirmAction.user.username} نهائياً؟ سيتم حذف ملفه ومكتبته وإلغاء جميع جلساته فوراً ولا يمكن التراجع عن هذا الإجراء.`,
+                  `Permanently delete @${confirmAction.user.username}? Their profile, saved library, and all active sessions will be erased immediately. This cannot be undone.`
+                )
+              )}
+            </p>
+
+            <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={confirmBusy}
+                onClick={() => setConfirmAction(null)}
+                className="inline-flex min-h-[44px] items-center justify-center rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] px-4 py-1.5 text-xs font-semibold text-[color:var(--nyxo-text-muted)] transition hover:border-white hover:text-white disabled:opacity-50 sm:min-h-[38px]"
+              >
+                {t(lang, 'إلغاء', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={confirmBusy}
+                onClick={handleConfirmPendingAction}
+                className={`inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-[var(--nyxo-radius-control)] px-4 py-1.5 text-xs font-bold transition disabled:opacity-50 sm:min-h-[38px] ${
+                  confirmAction.kind === 'unban_user'
+                    ? 'bg-white text-black hover:bg-neutral-200'
+                    : 'border border-red-500/50 bg-red-600 text-white hover:bg-red-500'
+                }`}
+              >
+                {confirmBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>
+                  {confirmAction.kind === 'revoke_device'
+                    ? t(lang, 'نعم، سحب الجهاز', 'Yes, Revoke Device')
+                    : confirmAction.kind === 'unban_user'
+                    ? t(lang, 'نعم، فك الحظر', 'Yes, Unban User')
+                    : confirmAction.kind === 'ban_user'
+                    ? t(lang, 'نعم، حظر الحساب', 'Yes, Ban User')
+                    : t(lang, 'نعم، حذف نهائي', 'Yes, Delete User')}
+                </span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

@@ -142,7 +142,7 @@ export function WatchlistView({
                 key={tab.id}
                 type="button"
                 onClick={() => onChangeFilter(tab.id)}
-                className={`nyxo-ease inline-flex min-h-[36px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] px-3.5 py-1.5 text-xs font-semibold transition duration-150 whitespace-nowrap ${
+                className={`nyxo-ease inline-flex min-h-[42px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] px-3.5 py-1.5 text-xs font-semibold transition duration-150 whitespace-nowrap sm:min-h-[36px] ${
                   activeFilter === tab.id
                     ? 'bg-[color:var(--nyxo-text)] text-[color:var(--nyxo-bg)]'
                     : 'bg-[color:var(--nyxo-surface)] text-[color:var(--nyxo-text-muted)] hover:bg-[color:var(--nyxo-surface-2)] hover:text-[color:var(--nyxo-text)]'
@@ -260,36 +260,36 @@ export function WatchlistView({
             return (
               <div
                 key={item.id}
-                className={`flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 transition duration-150 hover:bg-[color:var(--nyxo-surface-2)]/70 ${
+                className={`flex flex-col gap-3 px-3.5 py-3.5 transition duration-150 hover:bg-[color:var(--nyxo-surface-2)]/70 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:px-4 ${
                   isCompleted ? 'opacity-75' : ''
                 }`}
               >
                 {/* Left / Start: #Position + Reorder + Poster + Title & Meta */}
-                <div className="flex min-w-0 flex-1 items-center gap-3">
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <span className="w-8 text-center font-mono-tabular text-xs font-extrabold text-[color:var(--nyxo-text-muted)] sm:w-10">
+                <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3">
+                  <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
+                    <span className="w-7 text-center font-mono-tabular text-xs font-extrabold text-[color:var(--nyxo-text-muted)] sm:w-10">
                       #{posNumber}
                     </span>
 
                     {canReorder && (
-                      <div className="flex flex-col gap-0.5">
+                      <div className="flex flex-col gap-1 sm:gap-0.5">
                         <button
                           type="button"
                           disabled={globalIndex <= 0}
                           onClick={() => onMoveOrder(item, 'up', orderedItems)}
                           aria-label={t(lang, 'تحريك لأعلى', 'Move up')}
-                          className="flex h-6 w-6 items-center justify-center rounded border border-[color:var(--nyxo-border)] text-[color:var(--nyxo-text-subtle)] transition hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] disabled:opacity-25 sm:h-5 sm:w-5"
+                          className="flex h-8 w-8 items-center justify-center rounded border border-[color:var(--nyxo-border)] text-[color:var(--nyxo-text-subtle)] transition hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] disabled:opacity-25 sm:h-6 sm:w-6"
                         >
-                          <ArrowUp className="h-3 w-3" />
+                          <ArrowUp className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
                         </button>
                         <button
                           type="button"
                           disabled={globalIndex < 0 || globalIndex >= orderedItems.length - 1}
                           onClick={() => onMoveOrder(item, 'down', orderedItems)}
                           aria-label={t(lang, 'تحريك لأسفل', 'Move down')}
-                          className="flex h-6 w-6 items-center justify-center rounded border border-[color:var(--nyxo-border)] text-[color:var(--nyxo-text-subtle)] transition hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] disabled:opacity-25 sm:h-5 sm:w-5"
+                          className="flex h-8 w-8 items-center justify-center rounded border border-[color:var(--nyxo-border)] text-[color:var(--nyxo-text-subtle)] transition hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] disabled:opacity-25 sm:h-6 sm:w-6"
                         >
-                          <ArrowDown className="h-3 w-3" />
+                          <ArrowDown className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
                         </button>
                       </div>
                     )}
@@ -304,6 +304,7 @@ export function WatchlistView({
                       src={item.posterUrl}
                       alt={item.title}
                       mediaType={item.mediaType}
+                      lang={lang}
                       className="h-full w-full object-cover"
                     />
                   </button>
@@ -312,7 +313,7 @@ export function WatchlistView({
                     <button
                       type="button"
                       onClick={() => onOpenDetails(item)}
-                      className={`block max-w-full truncate text-start text-sm font-bold transition hover:underline ${
+                      className={`line-clamp-2 block max-w-full break-words text-start text-sm leading-snug font-bold transition hover:underline ${
                         isCompleted
                           ? 'text-[color:var(--nyxo-text-muted)] line-through decoration-white/30'
                           : 'text-[color:var(--nyxo-text)]'
@@ -341,12 +342,12 @@ export function WatchlistView({
                 </div>
 
                 {/* Right / End: Manual status select + One-tap "خلصت" + Play */}
-                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <div className="flex w-full shrink-0 flex-wrap items-center justify-end gap-2 sm:w-auto">
                   <select
                     aria-label={`${t(lang, 'حالة', 'Status')}: ${item.title}`}
                     value={status}
                     onChange={(e) => onSetStatus(item, e.target.value as WatchStatus)}
-                    className="min-h-[36px] rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] px-2.5 py-1 text-xs font-medium text-[color:var(--nyxo-text-muted)] focus:border-[color:var(--nyxo-border-strong)] focus:outline-none"
+                    className="min-h-[44px] flex-1 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] px-2.5 py-1 text-xs font-medium text-[color:var(--nyxo-text-muted)] focus:border-[color:var(--nyxo-border-strong)] focus:outline-none sm:min-h-[36px] sm:flex-none"
                   >
                     <option value="unwatched">{t(lang, 'لم يُشاهد', 'Unwatched')}</option>
                     <option value="watching">{t(lang, 'جاري', 'In Progress')}</option>
@@ -357,7 +358,7 @@ export function WatchlistView({
                     type="button"
                     onClick={() => onToggleDoneOneTap(item)}
                     aria-pressed={isCompleted}
-                    className={`nyxo-ease inline-flex min-h-[36px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] px-3.5 py-1.5 text-xs font-bold transition whitespace-nowrap ${
+                    className={`nyxo-ease inline-flex min-h-[44px] items-center gap-1.5 rounded-[var(--nyxo-radius-control)] px-3.5 py-1.5 text-xs font-bold transition whitespace-nowrap sm:min-h-[36px] ${
                       isCompleted
                         ? 'bg-[color:var(--nyxo-accent)] text-[color:var(--nyxo-accent-fg)] hover:bg-[color:var(--nyxo-accent-hover)]'
                         : 'border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)] text-[color:var(--nyxo-text)] hover:bg-[color:var(--nyxo-surface-hover)]'
@@ -371,7 +372,7 @@ export function WatchlistView({
                     type="button"
                     onClick={() => onWatchMedia(item)}
                     aria-label={`${t(lang, 'مشاهدة', 'Watch')} ${item.title}`}
-                    className="nyxo-ease inline-flex h-[36px] w-[36px] items-center justify-center rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] text-[color:var(--nyxo-text)] transition hover:border-[color:var(--nyxo-border-strong)] hover:bg-[color:var(--nyxo-accent)] hover:text-[color:var(--nyxo-accent-fg)]"
+                    className="nyxo-ease inline-flex h-11 w-11 items-center justify-center rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] text-[color:var(--nyxo-text)] transition hover:border-[color:var(--nyxo-border-strong)] hover:bg-[color:var(--nyxo-accent)] hover:text-[color:var(--nyxo-accent-fg)] sm:h-[36px] sm:w-[36px]"
                   >
                     <Play className="h-3.5 w-3.5 fill-current" />
                   </button>

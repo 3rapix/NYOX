@@ -1,16 +1,17 @@
 import { useEffect, useState } from 'react';
 import { Clapperboard, Film, Tv } from 'lucide-react';
 import type { MediaType } from '../types/media';
-import { mediaTypeLabel } from '../lib/formatTime';
+import { mediaTypeLabelTranslated, type AppLang } from '../lib/i18n';
 
 interface MediaPosterProps {
   src?: string;
   alt: string;
   mediaType: MediaType;
   className?: string;
+  lang?: AppLang;
 }
 
-export function MediaPoster({ src, alt, mediaType, className = '' }: MediaPosterProps) {
+export function MediaPoster({ src, alt, mediaType, className = '', lang }: MediaPosterProps) {
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
@@ -20,6 +21,9 @@ export function MediaPoster({ src, alt, mediaType, className = '' }: MediaPoster
   const isFallback = !src || failed;
 
   if (isFallback) {
+    const activeLang: AppLang =
+      lang ||
+      (typeof document !== 'undefined' && document.documentElement.lang === 'en' ? 'en' : 'ar');
     const TypeIcon =
       mediaType === 'anime' || mediaType === 'cartoon'
         ? Clapperboard
@@ -46,7 +50,7 @@ export function MediaPoster({ src, alt, mediaType, className = '' }: MediaPoster
             <TypeIcon className="h-5 w-5" />
           </div>
           <span className="text-[11px] font-medium text-[color:var(--nyxo-text-subtle)]">
-            {mediaTypeLabel(mediaType)}
+            {mediaTypeLabelTranslated(mediaType, activeLang)}
           </span>
           <span className="line-clamp-3 max-w-[92%] text-xs font-bold leading-snug text-[color:var(--nyxo-text)] text-balance">
             {alt}

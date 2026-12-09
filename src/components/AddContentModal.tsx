@@ -16,7 +16,7 @@ import {
 import type { DiscoveredMediaPayload, MediaType } from '../types/media';
 import { apiFetch, getDeviceLabel, getOrCreateDeviceId, reportTelemetryEvent } from '../lib/apiClient';
 import { extractFirestoreErrorDetails, logSilentActivity } from '../lib/firebase';
-import { mediaTypeLabelTranslated, t, toFriendlyErrorMessage, type AppLang } from '../lib/i18n';
+import { mediaTypeLabelTranslated, t, toFriendlyErrorMessage, translateSubtitleLanguageLabel, type AppLang } from '../lib/i18n';
 import { MediaPoster } from './MediaPoster';
 
 interface AddContentModalProps {
@@ -122,7 +122,16 @@ export function AddContentModal({
 
   const runSearch = async (searchText: string, nextExcludeIds: string[]) => {
     const trimmed = searchText.trim();
-    if (!trimmed) return;
+    if (!trimmed) {
+      setError(
+        t(
+          lang,
+          'اكتب اسم العمل أو الصق الرابط أولاً.',
+          'Enter a title or paste a link first.'
+        )
+      );
+      return;
+    }
     setError('');
     setSaveError('');
     setNotFoundMessage('');
@@ -142,15 +151,14 @@ export function AddContentModal({
       });
       const data = await res.json().catch(() => ({}));
       if (res.status === 404 || data?.notFound) {
-        const msg =
-          data?.error ||
-          t(
-            lang,
-            'نعتذر، لم يتم العثور على الفيلم أو المسلسل الذي تبحث عنه.',
-            'Sorry, we could not find the movie or series you searched for.'
-          );
+        const msg = toFriendlyErrorMessage(
+          data?.error,
+          lang,
+          'نعتذر، لم يتم العثور على الفيلم أو المسلسل الذي تبحث عنه.',
+          'Sorry, we could not find the movie or series you searched for.'
+        );
         setNotFoundMessage(msg);
-        reportSearchMissSilently(trimmed, msg);
+        reportSearchMissSilently(trimmed, typeof data?.error === 'string' && data.error ? data.error : msg);
         return;
       }
       if (!res.ok) {
@@ -325,18 +333,18 @@ export function AddContentModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-md"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur-md sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="add-content-modal-title"
       onClick={handleClose}
     >
       <div
-        className="relative max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-6 shadow-2xl"
+        className="relative max-h-[calc(100dvh-1.5rem)] w-full max-w-2xl overflow-y-auto rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-4 shadow-2xl sm:max-h-[90vh] sm:p-6"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-5 flex items-center justify-between gap-4 border-b border-[color:var(--nyxo-border)] pb-4">
-          <div>
+          <div className="min-w-0">
             <h2
               id="add-content-modal-title"
               className="text-lg font-extrabold text-[color:var(--nyxo-text)]"
@@ -354,7 +362,7 @@ export function AddContentModal({
           <button
             type="button"
             onClick={handleClose}
-            className="flex h-9 w-9 items-center justify-center rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] text-[color:var(--nyxo-text-muted)] transition hover:bg-[color:var(--nyxo-surface-2)] hover:text-[color:var(--nyxo-text)]"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] text-[color:var(--nyxo-text-muted)] transition hover:bg-[color:var(--nyxo-surface-2)] hover:text-[color:var(--nyxo-text)] sm:h-9 sm:w-9"
             aria-label={t(lang, 'إغلاق', 'Close')}
           >
             <X className="h-4 w-4" />
@@ -444,7 +452,7 @@ export function AddContentModal({
             </div>
 
             {pathMode === 'manual' ? (
-              <form onSubmit={handleSaveManual} className="space-y-4">
+              <form noValidate onSubmit={handleSaveManual} className="space-y-4">
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                   <div className="space-y-1.5 sm:col-span-2">
                     <label
@@ -456,7 +464,6 @@ export function AddContentModal({
                     <input
                       id="manual-title-input"
                       type="text"
-                      required
                       maxLength={200}
                       value={manualTitle}
                       onChange={(e) => {
@@ -479,9 +486,7 @@ export function AddContentModal({
                     <input
                       id="manual-year-input"
                       type="number"
-                      min={1880}
-                      max={2100}
-                      required
+                      inputMode="numeric"
                       value={manualYear}
                       onChange={(e) => {
                         setManualYear(e.target.value);
@@ -493,7 +498,7 @@ export function AddContentModal({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)]/70 p-3">
-                  <span className="ml-1 text-[11px] text-[color:var(--nyxo-text-muted)]">
+                  <span className="me-1 text-[11px] text-[color:var(--nyxo-text-muted)]">
                     {t(lang, 'النوع:', 'Type:')}
                   </span>
                   {(
@@ -508,7 +513,7 @@ export function AddContentModal({
                       key={opt.id}
                       type="button"
                       onClick={() => setManualType(opt.id)}
-                      className={`rounded-[8px] px-3 py-1.5 text-[11px] font-semibold transition ${
+                      className={`min-h-[38px] rounded-[8px] px-3 py-1.5 text-[11px] font-semibold transition sm:min-h-0 ${
                         manualType === opt.id
                           ? 'bg-[color:var(--nyxo-text)] text-[color:var(--nyxo-bg)]'
                           : 'border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] text-[color:var(--nyxo-text-muted)] hover:text-[color:var(--nyxo-text)]'
@@ -539,7 +544,7 @@ export function AddContentModal({
                   </button>
                   <button
                     type="submit"
-                    disabled={isSaving || !manualTitle.trim()}
+                    disabled={isSaving}
                     className="nyxo-ease inline-flex min-h-[42px] items-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-5 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] disabled:opacity-50"
                   >
                     {isSaving ? (
@@ -558,7 +563,7 @@ export function AddContentModal({
               </form>
             ) : (
               <>
-                <form onSubmit={handleSubmit} className="space-y-4">
+                <form noValidate onSubmit={handleSubmit} className="space-y-4">
                   <div className="flex flex-col gap-2.5 sm:flex-row">
                     <div className="relative flex-1">
                       <Search
@@ -569,7 +574,10 @@ export function AddContentModal({
                       <input
                         type="text"
                         value={query}
-                        onChange={(e) => setQuery(e.target.value)}
+                        onChange={(e) => {
+                          setQuery(e.target.value);
+                          if (error) setError('');
+                        }}
                         placeholder={t(
                           lang,
                           'اسم الفيلم، المسلسل، الأنمي، الكرتون أو رابط منشور...',
@@ -583,7 +591,7 @@ export function AddContentModal({
                     </div>
                     <button
                       type="submit"
-                      disabled={isSearching || !query.trim()}
+                      disabled={isSearching}
                       className="nyxo-ease inline-flex min-h-[44px] shrink-0 items-center justify-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-5 py-2.5 text-sm font-bold text-[color:var(--nyxo-accent-fg)] transition duration-200 hover:bg-[color:var(--nyxo-accent-hover)] disabled:opacity-50 whitespace-nowrap"
                     >
                       {isSearching ? (
@@ -613,7 +621,7 @@ export function AddContentModal({
                       className="min-h-[38px] w-full rounded-[8px] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-3 py-2 text-xs text-[color:var(--nyxo-text)] placeholder:text-[color:var(--nyxo-text-subtle)] focus:border-[color:var(--nyxo-border-strong)] focus:outline-none"
                     />
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="ml-1 text-[11px] text-[color:var(--nyxo-text-muted)]">
+                      <span className="me-1 text-[11px] text-[color:var(--nyxo-text-muted)]">
                         {t(lang, 'النوع:', 'Type:')}
                       </span>
                       {(
@@ -629,7 +637,7 @@ export function AddContentModal({
                           key={opt.id}
                           type="button"
                           onClick={() => setPreferredType(opt.id)}
-                          className={`rounded-[8px] px-3 py-1.5 text-[11px] font-semibold transition ${
+                          className={`min-h-[38px] rounded-[8px] px-3 py-1.5 text-[11px] font-semibold transition sm:min-h-0 ${
                             preferredType === opt.id
                               ? 'bg-[color:var(--nyxo-text)] text-[color:var(--nyxo-bg)]'
                               : 'border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] text-[color:var(--nyxo-text-muted)] hover:text-[color:var(--nyxo-text)]'
@@ -696,6 +704,7 @@ export function AddContentModal({
                           src={discovered.posterUrl}
                           alt={discovered.title}
                           mediaType={discovered.mediaType}
+                          lang={lang}
                           className="h-full w-full object-cover"
                         />
                       </div>
@@ -729,7 +738,7 @@ export function AddContentModal({
                               </>
                             )}
                             <span aria-hidden="true">·</span>
-                            <span>{discovered.subtitleLanguage}</span>
+                            <span>{translateSubtitleLanguageLabel(discovered.subtitleLanguage, lang)}</span>
                           </div>
                         </div>
 
@@ -746,12 +755,19 @@ export function AddContentModal({
                         )}
 
                         <p className="text-[11px] text-[color:var(--nyxo-text-subtle)]">
-                          {canonSeasons.length > 0 &&
-                            `${t(lang, 'المواسم الأساسية', 'Main seasons')}: ${canonSeasons.length}`}
-                          {relatedMovieSeasons.length > 0 &&
-                            ` · ${t(lang, 'أفلام مرتبطة', 'Related movies')}: ${relatedMovieSeasons.length}`}
-                          {specialSeasons.length > 0 &&
-                            ` · ${t(lang, 'حلقات خاصة', 'Specials')}: ${specialSeasons.length}`}
+                          {[
+                            canonSeasons.length > 0
+                              ? `${t(lang, 'المواسم الأساسية', 'Main seasons')}: ${canonSeasons.length}`
+                              : null,
+                            relatedMovieSeasons.length > 0
+                              ? `${t(lang, 'أفلام مرتبطة', 'Related movies')}: ${relatedMovieSeasons.length}`
+                              : null,
+                            specialSeasons.length > 0
+                              ? `${t(lang, 'حلقات خاصة', 'Specials')}: ${specialSeasons.length}`
+                              : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
                         </p>
                       </div>
                     </div>
@@ -846,7 +862,7 @@ export function AddContentModal({
               </>
             )}
 
-            <div className="mt-5 flex items-center justify-between border-t border-[color:var(--nyxo-border)] pt-3.5 text-xs text-[color:var(--nyxo-text-muted)]">
+            <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-[color:var(--nyxo-border)] pt-3.5 text-xs text-[color:var(--nyxo-text-muted)]">
               <span>
                 {t(lang, 'هل لديك قائمة طويلة من الأعمال؟', 'Have a long list of titles?')}
               </span>
@@ -856,7 +872,7 @@ export function AddContentModal({
                   handleClose();
                   onOpenBulkImport();
                 }}
-                className="inline-flex items-center gap-1.5 font-bold text-[color:var(--nyxo-text)] underline hover:opacity-80"
+                className="inline-flex min-h-[36px] items-center gap-1.5 font-bold text-[color:var(--nyxo-text)] underline hover:opacity-80"
               >
                 <Upload className="h-3.5 w-3.5" />
                 <span>{t(lang, 'استيراد دفعة واحدة', 'Bulk Import')}</span>

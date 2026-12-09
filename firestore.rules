@@ -357,7 +357,10 @@ service cloud.firestore {
             )
           )
         );
-      allow delete: if false;
+      allow delete: if isValidId(userId)
+        && isAdmin()
+        && userId != request.auth.uid
+        && (resource == null || !('role' in existing()) || existing().role != 'admin');
 
       // User's Personal Media Library (owner not banned, or admin inspection)
       match /library/{mediaId} {
@@ -407,7 +410,7 @@ service cloud.firestore {
               'hasMoreSeasons', 'lastDurationSeconds', 'runtimeSeconds', 'updatedAt'
             ])
           );
-        allow delete: if isValidId(userId) && isValidId(mediaId) && isOwnerNotBanned(userId);
+        allow delete: if isValidId(userId) && isValidId(mediaId) && (isOwnerNotBanned(userId) || isAdmin());
 
         // Seasons Subcollection (uses existsAfter for atomic batch create with parent)
         match /seasons/{seasonId} {
@@ -430,7 +433,7 @@ service cloud.firestore {
             && incoming().createdAt == existing().createdAt
             && incoming().updatedAt == request.time
             && incoming().diff(existing()).affectedKeys().hasOnly(['episodes', 'episodeCount', 'subtitleStatus', 'updatedAt']);
-          allow delete: if isValidId(userId) && isValidId(mediaId) && isValidId(seasonId) && isOwnerNotBanned(userId);
+          allow delete: if isValidId(userId) && isValidId(mediaId) && isValidId(seasonId) && (isOwnerNotBanned(userId) || isAdmin());
         }
       }
     }

@@ -35,6 +35,8 @@ export interface ServerUserRecord {
   role: 'user' | 'admin';
   status: UserStatus;
   trustEpoch: number;
+  deviceEpochs?: Record<string, number>;
+  revokedDevices?: Record<string, number>;
   trustedDevices: TrustedDeviceRecord[];
   lastDeviceId?: string;
   lastDeviceLabel?: string;
@@ -56,7 +58,9 @@ export interface ServerActivityEvent {
     | 'otp_burned'
     | 'admin_pin_fail'
     | 'user_banned'
+    | 'user_unbanned'
     | 'user_approved'
+    | 'user_deleted'
     | 'device_revoked'
     | 'rate_limited'
     | 'injection_blocked'
@@ -107,6 +111,7 @@ interface SecurityVault {
   telegramBotToken?: string;
   telegramChatId?: string;
   users: Record<string, ServerUserRecord>;
+  deletedUids?: Record<string, number>;
   activity: ServerActivityEvent[];
 }
 
@@ -153,6 +158,14 @@ function loadVault(): SecurityVault {
     if (fs.existsSync(VAULT_FILE)) {
       const raw = fs.readFileSync(VAULT_FILE, 'utf8');
       const parsed = JSON.parse(raw) as Partial<SecurityVault>;
+      const deletedUids: Record<string, number> = {};
+      if (parsed.deletedUids && typeof parsed.deletedUids === 'object') {
+        for (const [k, v] of Object.entries(parsed.deletedUids)) {
+          if (typeof k === 'string' && typeof v === 'number' && Number.isFinite(v)) {
+            deletedUids[k] = v;
+          }
+        }
+      }
       return {
         sessionSecret: envSecret || parsed.sessionSecret || crypto.randomBytes(32).toString('hex'),
         adminPinHash: typeof parsed.adminPinHash === 'string' ? parsed.adminPinHash : undefined,
@@ -160,6 +173,7 @@ function loadVault(): SecurityVault {
         telegramBotToken: typeof parsed.telegramBotToken === 'string' ? parsed.telegramBotToken : undefined,
         telegramChatId: typeof parsed.telegramChatId === 'string' ? parsed.telegramChatId : undefined,
         users: parsed.users && typeof parsed.users === 'object' ? parsed.users : {},
+        deletedUids,
         activity: Array.isArray(parsed.activity) ? parsed.activity.slice(0, 250) : [],
       };
     }
@@ -169,6 +183,7 @@ function loadVault(): SecurityVault {
   const created: SecurityVault = {
     sessionSecret: envSecret || crypto.randomBytes(32).toString('hex'),
     users: {},
+    deletedUids: {},
     activity: [],
   };
   saveVault(created);
@@ -740,16 +755,27 @@ export function issueSessionToken(data: Omit<SessionTokenPayload, 'exp'>): strin
   });
 }
 
+function isUidDeleted(uid: string): boolean {
+  return Boolean(uid && vault.deletedUids?.[uid]);
+}
+
+function getEffectiveDeviceEpoch(rec: ServerUserRecord, deviceId: string): number {
+  return Math.max(rec.trustEpoch || 1, rec.deviceEpochs?.[deviceId] || 1);
+}
+
 function isUserActiveOnDevice(uid: string, deviceId: string, epoch: number): ServerUserRecord | null {
+  if (isUidDeleted(uid)) return null;
   const rec = vault.users[uid];
   if (!rec) return null;
   if (rec.status === 'banned') return null;
+  if (rec.revokedDevices?.[deviceId]) return null;
+  const requiredEpoch = getEffectiveDeviceEpoch(rec, deviceId);
   if (rec.role === 'admin') {
     if (rec.trustEpoch !== epoch) return null;
     return rec;
   }
   if (rec.status !== 'approved') return null;
-  if (rec.trustEpoch !== epoch) return null;
+  if (epoch !== requiredEpoch) return null;
   if (!rec.trustedDevices.some((d) => d.deviceId === deviceId)) return null;
   return rec;
 }
@@ -789,7 +815,7 @@ export function authenticateApiRequest(req: Request): AuthenticatedContext | nul
   if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
     const token = authHeader.slice(7).trim();
     const parsed = verifyHmacPayload<SessionTokenPayload>(token);
-    if (parsed && parsed.exp > Date.now()) {
+    if (parsed && parsed.exp > Date.now() && !isUidDeleted(parsed.uid)) {
       const rec = vault.users[parsed.uid];
       if (rec) {
         const active = isUserActiveOnDevice(parsed.uid, parsed.deviceId, parsed.epoch);
@@ -802,11 +828,12 @@ export function authenticateApiRequest(req: Request): AuthenticatedContext | nul
           };
         }
         // In serverless runtimes, a sibling/cold instance or /api/auth/session hydration may leave vault.users[uid]
-        // without the newly approved device yet; honor the server-HMAC-signed token unless banned or epoch-revoked.
+        // without the newly approved device yet; honor the server-HMAC-signed token unless banned, revoked, or epoch-revoked.
         if (
           IS_SERVERLESS_RUNTIME &&
           rec.status !== 'banned' &&
-          parsed.epoch >= rec.trustEpoch
+          !rec.revokedDevices?.[parsed.deviceId] &&
+          parsed.epoch >= getEffectiveDeviceEpoch(rec, parsed.deviceId)
         ) {
           syncServerlessTrustedDevice(rec, parsed.deviceId, parsed.epoch);
           return {
@@ -830,7 +857,7 @@ export function authenticateApiRequest(req: Request): AuthenticatedContext | nul
 
   // 2. Fallback to HttpOnly Device Cert cookie (essential for <video>, hls.js, <track> requests)
   const cert = readDeviceCertCookie(req);
-  if (cert) {
+  if (cert && !isUidDeleted(cert.uid)) {
     const rec = vault.users[cert.uid];
     if (rec) {
       const active = isUserActiveOnDevice(cert.uid, cert.deviceId, cert.epoch);
@@ -846,7 +873,8 @@ export function authenticateApiRequest(req: Request): AuthenticatedContext | nul
         IS_SERVERLESS_RUNTIME &&
         cert.approved === true &&
         rec.status !== 'banned' &&
-        cert.epoch >= rec.trustEpoch
+        !rec.revokedDevices?.[cert.deviceId] &&
+        cert.epoch >= getEffectiveDeviceEpoch(rec, cert.deviceId)
       ) {
         syncServerlessTrustedDevice(rec, cert.deviceId, cert.epoch);
         return {
@@ -1159,7 +1187,7 @@ async function hydrateUserFromFirestore(
   uid: string,
   userIdToken: string
 ): Promise<ServerUserRecord | null> {
-  if (!uid || !userIdToken) return null;
+  if (!uid || !userIdToken || isUidDeleted(uid)) return null;
   try {
     const projectId = firebaseConfig.projectId;
     const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
@@ -1324,6 +1352,10 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
     }
 
     const ip = getClientIp(req);
+    if (isUidDeleted(verified.uid)) {
+      res.status(403).json({ error: 'تم حذف هذا الحساب من قِبل الإدارة.', deleted: true });
+      return;
+    }
     const existing = vault.users[verified.uid];
     if (existing?.status === 'banned') {
       res.status(403).json({ error: 'هذا الحساب موقوف من قِبل الإدارة.' });
@@ -1394,6 +1426,11 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
     }
 
     const ip = getClientIp(req);
+    if (isUidDeleted(verified.uid)) {
+      clearDeviceCertCookie(req, res);
+      res.status(403).json({ error: 'تم حذف هذا الحساب من قِبل الإدارة.', deleted: true });
+      return;
+    }
     let rec: ServerUserRecord | undefined = vault.users[verified.uid];
     if (!rec) {
       rec = (await hydrateUserFromFirestore(verified.uid, idToken)) || undefined;
@@ -1431,18 +1468,22 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
 
     // STRICT DEVICE BINDING: User must be approved AND must present valid HttpOnly HMAC device cert matching uid+deviceId+epoch
     const cert = readDeviceCertCookie(req);
+    const requiredEpoch = getEffectiveDeviceEpoch(rec, deviceId);
+    const deviceRevoked = Boolean(rec.revokedDevices?.[deviceId]);
     const hasValidDeviceCert = Boolean(
-      cert &&
+      !deviceRevoked &&
+        cert &&
         cert.uid === rec.uid &&
         cert.deviceId === deviceId &&
-        cert.epoch === rec.trustEpoch &&
+        cert.epoch === requiredEpoch &&
         cert.approved !== false
     );
     const hasTrustedDeviceEntry =
-      rec.trustedDevices.some((d) => d.deviceId === deviceId) ||
-      Boolean(IS_SERVERLESS_RUNTIME && hasValidDeviceCert);
+      !deviceRevoked &&
+      (rec.trustedDevices.some((d) => d.deviceId === deviceId) ||
+        Boolean(IS_SERVERLESS_RUNTIME && hasValidDeviceCert));
 
-    if ((rec.status === 'approved' || (IS_SERVERLESS_RUNTIME && cert?.approved)) && hasTrustedDeviceEntry && hasValidDeviceCert) {
+    if ((rec.status === 'approved' || (IS_SERVERLESS_RUNTIME && cert?.approved && !deviceRevoked)) && hasTrustedDeviceEntry && hasValidDeviceCert) {
       rec.status = 'approved';
       const dev = rec.trustedDevices.find((d) => d.deviceId === deviceId);
       if (dev) {
@@ -1460,7 +1501,7 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
         uid: rec.uid,
         deviceId,
         role: rec.role,
-        epoch: rec.trustEpoch,
+        epoch: requiredEpoch,
         approved: true,
       });
       const sessionToken = issueSessionToken({
@@ -1468,7 +1509,7 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
         username: rec.username,
         role: rec.role,
         deviceId,
-        epoch: rec.trustEpoch,
+        epoch: requiredEpoch,
       });
       res.json({
         requiresOtp: false,
@@ -1526,6 +1567,10 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
     const verified = await verifyFirebaseIdToken(idToken);
     if (!verified) {
       res.status(401).json({ error: 'انتهت جلسة الحساب. أعد المحاولة.' });
+      return;
+    }
+    if (isUidDeleted(verified.uid)) {
+      res.status(403).json({ error: 'تم حذف هذا الحساب من قِبل الإدارة.', deleted: true });
       return;
     }
 
@@ -1679,6 +1724,10 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
     }
 
     rec.status = 'approved';
+    if (rec.revokedDevices && rec.revokedDevices[deviceId]) {
+      delete rec.revokedDevices[deviceId];
+    }
+    const effectiveEpoch = getEffectiveDeviceEpoch(rec, deviceId);
     const existingDev = rec.trustedDevices.find((d) => d.deviceId === deviceId);
     if (existingDev) {
       existingDev.label = deviceLabel;
@@ -1713,7 +1762,7 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
       uid: rec.uid,
       deviceId,
       role: rec.role,
-      epoch: rec.trustEpoch,
+      epoch: effectiveEpoch,
       approved: true,
     });
     const sessionToken = issueSessionToken({
@@ -1721,7 +1770,7 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
       username: rec.username,
       role: rec.role,
       deviceId,
-      epoch: rec.trustEpoch,
+      epoch: effectiveEpoch,
     });
 
     res.json({
@@ -1747,6 +1796,10 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
     const verified = await verifyFirebaseIdToken(idToken);
     if (!verified || !deviceId) {
       res.status(401).json({ error: 'تعذر طلب كود جديد.' });
+      return;
+    }
+    if (isUidDeleted(verified.uid)) {
+      res.status(403).json({ error: 'تم حذف هذا الحساب من قِبل الإدارة.', deleted: true });
       return;
     }
     let rec: ServerUserRecord | undefined = vault.users[verified.uid];
@@ -1789,6 +1842,15 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
       res.status(401).json({ authenticated: false });
       return;
     }
+    if (isUidDeleted(verified.uid)) {
+      clearDeviceCertCookie(req, res);
+      res.status(403).json({
+        authenticated: false,
+        deleted: true,
+        error: 'تم حذف هذا الحساب من قِبل الإدارة.',
+      });
+      return;
+    }
 
     let rec: ServerUserRecord | undefined = vault.users[verified.uid];
     if (!rec) {
@@ -1817,11 +1879,14 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
     }
 
     const cert = readDeviceCertCookie(req);
+    const requiredEpoch = getEffectiveDeviceEpoch(rec, deviceId);
+    const deviceRevoked = Boolean(rec.revokedDevices?.[deviceId]);
     const validCookie = Boolean(
-      cert &&
+      !deviceRevoked &&
+        cert &&
         cert.uid === verified.uid &&
         cert.deviceId === deviceId &&
-        cert.epoch === rec.trustEpoch &&
+        cert.epoch === requiredEpoch &&
         cert.approved !== false
     );
 
@@ -1868,11 +1933,17 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
       return;
     }
 
+    if (deviceRevoked) {
+      clearDeviceCertCookie(req, res);
+      res.json({ authenticated: false, requiresDeviceOtp: true });
+      return;
+    }
+
     const trustedOnDevice =
       rec.trustedDevices.some((d) => d.deviceId === deviceId) ||
-      Boolean(IS_SERVERLESS_RUNTIME && cert?.approved === true);
+      Boolean(IS_SERVERLESS_RUNTIME && cert?.approved === true && validCookie);
 
-    if ((rec.status === 'approved' || (IS_SERVERLESS_RUNTIME && cert?.approved)) && validCookie && trustedOnDevice) {
+    if ((rec.status === 'approved' || (IS_SERVERLESS_RUNTIME && cert?.approved && validCookie)) && validCookie && trustedOnDevice) {
       const now = Date.now();
       rec.status = 'approved';
       const existingDev = rec.trustedDevices.find((d) => d.deviceId === deviceId);
@@ -1893,7 +1964,7 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
         uid: rec.uid,
         role: 'user',
         deviceId,
-        epoch: rec.trustEpoch,
+        epoch: requiredEpoch,
         approved: true,
       });
       const sessionToken = issueSessionToken({
@@ -1901,7 +1972,7 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
         username: rec.username,
         role: 'user',
         deviceId,
-        epoch: rec.trustEpoch,
+        epoch: requiredEpoch,
       });
       res.json({
         authenticated: true,
@@ -1924,7 +1995,8 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
   // Lightweight authenticated session & HttpOnly device-cert cookie refresh
   app.post('/api/auth/refresh', requireVerifiedMediaSession, (req, res) => {
     const authCtx = (req as Request & { nyxoAuth?: AuthenticatedContext }).nyxoAuth;
-    if (!authCtx) {
+    if (!authCtx || isUidDeleted(authCtx.uid)) {
+      clearDeviceCertCookie(req, res);
       res.status(401).json({
         error: 'الجلسة غير مفعلة أو الجهاز غير موثوق.',
         requiresAuth: true,
@@ -1933,10 +2005,10 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
     }
 
     const rec = vault.users[authCtx.uid];
-    if (rec && rec.status === 'banned') {
+    if (rec && (rec.status === 'banned' || rec.revokedDevices?.[authCtx.deviceId])) {
       clearDeviceCertCookie(req, res);
       res.status(401).json({
-        error: 'هذا الحساب موقوف.',
+        error: rec.status === 'banned' ? 'هذا الحساب موقوف.' : 'تم إلغاء توثيق هذا الجهاز.',
         requiresAuth: true,
       });
       return;
@@ -1948,7 +2020,9 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
         ? verifyHmacPayload<SessionTokenPayload>(authHeader.slice(7).trim())
         : null;
     const cert = readDeviceCertCookie(req);
-    const epoch = rec?.trustEpoch ?? cert?.epoch ?? bearerParsed?.epoch ?? 1;
+    const epoch = rec
+      ? getEffectiveDeviceEpoch(rec, authCtx.deviceId)
+      : cert?.epoch ?? bearerParsed?.epoch ?? 1;
     if (rec) {
       syncServerlessTrustedDevice(rec, authCtx.deviceId, epoch);
       saveVault(vault);
@@ -2217,7 +2291,7 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
     if (!requireAdminContext(req, res)) return;
     const now = Date.now();
     const pendingOtps = Array.from(activeOtpChallenges.values())
-      .filter((c) => !c.consumed && c.expiresAt > now)
+      .filter((c) => !c.consumed && c.expiresAt > now && !isUidDeleted(c.uid))
       .sort((a, b) => b.createdAt - a.createdAt)
       .map((c) => ({
         challengeId: c.challengeId,
@@ -2233,9 +2307,9 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
         expiresAt: c.expiresAt,
       }));
 
-    const users = Object.values(vault.users).sort(
-      (a, b) => (b.lastSeenAt || 0) - (a.lastSeenAt || 0)
-    );
+    const users = Object.values(vault.users)
+      .filter((u) => !isUidDeleted(u.uid))
+      .sort((a, b) => (b.lastSeenAt || 0) - (a.lastSeenAt || 0));
 
     const tg = getTelegramCredentials();
     res.json({
@@ -2510,23 +2584,90 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
     }
   });
 
+  const hydrateAdminTargetUserRecord = (
+    uid: string,
+    rawUsername: unknown,
+    rawDevices: unknown,
+    fallbackStatus: UserStatus = 'pending'
+  ): ServerUserRecord | null => {
+    const cleanUsername = sanitizeUsernameInput(rawUsername);
+    if (!cleanUsername) return null;
+    const now = Date.now();
+    const trustedDevices: TrustedDeviceRecord[] = Array.isArray(rawDevices)
+      ? rawDevices
+          .slice(0, 20)
+          .map((d) => {
+            const devId =
+              d && typeof d === 'object' && 'deviceId' in d
+                ? sanitizeDeviceId((d as { deviceId?: unknown }).deviceId)
+                : '';
+            if (!devId) return null;
+            const label =
+              d && typeof d === 'object' && 'label' in d
+                ? sanitizeDeviceLabel((d as { label?: unknown }).label)
+                : 'Trusted Device';
+            return {
+              deviceId: devId,
+              label,
+              approvedAt: now,
+              lastSeenAt: now,
+            };
+          })
+          .filter((x): x is TrustedDeviceRecord => Boolean(x))
+      : [];
+    const created: ServerUserRecord = {
+      uid,
+      username: cleanUsername,
+      role: 'user',
+      status: fallbackStatus,
+      trustEpoch: 1,
+      trustedDevices,
+      lastSeenAt: now,
+    };
+    vault.users[uid] = created;
+    return created;
+  };
+
   app.post('/api/admin/users/status', (req, res) => {
-    if (!requireAdminContext(req, res)) return;
+    const adminCtx = requireAdminContext(req, res);
+    if (!adminCtx) return;
     const uid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
     const status = req.body?.status as UserStatus;
     if (!uid || !['pending', 'approved', 'banned'].includes(status)) {
-      res.status(400).json({ error: 'Invalid status' });
+      res.status(400).json({ error: 'حالة المستخدم المطلوبة غير صالحة.' });
       return;
     }
-    const rec = vault.users[uid];
+    if (uid === adminCtx.uid) {
+      res.status(403).json({ error: 'لا يمكن تغيير حالة حساب الأدمن الحالي.' });
+      return;
+    }
+    if (isUidDeleted(uid)) {
+      res.status(404).json({ error: 'تم حذف هذا المستخدم بالفعل.' });
+      return;
+    }
+    let rec: ServerUserRecord | undefined = vault.users[uid];
     if (!rec) {
-      res.status(404).json({ error: 'User not found' });
+      if (req.body?.role === 'admin') {
+        res.status(403).json({ error: 'لا يمكن تعديل حالة حساب الإدارة.' });
+        return;
+      }
+      rec =
+        hydrateAdminTargetUserRecord(
+          uid,
+          req.body?.username,
+          req.body?.trustedDevices,
+          status === 'approved' ? 'banned' : 'pending'
+        ) || undefined;
+    }
+    if (!rec) {
+      res.status(404).json({ error: 'المستخدم غير موجود.' });
       return;
     }
     if (rec.role === 'admin') {
-      res.status(400).json({ error: 'Cannot change admin status' });
+      res.status(403).json({ error: 'لا يمكن تعديل حالة حساب الإدارة.' });
       return;
     }
+    const prevStatus = rec.status;
     rec.status = status;
     if (status === 'banned') {
       rec.trustEpoch += 1;
@@ -2546,8 +2687,11 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
       pushServerActivity({
         uid,
         username: rec.username,
-        eventType: 'user_approved',
-        summary: `Admin approved @${rec.username}`,
+        eventType: prevStatus === 'banned' ? 'user_unbanned' : 'user_approved',
+        summary:
+          prevStatus === 'banned'
+            ? `Admin unbanned @${rec.username}`
+            : `Admin approved @${rec.username}`,
       });
     }
     saveVault(vault, true);
@@ -2555,16 +2699,58 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
   });
 
   app.post('/api/admin/devices/revoke', (req, res) => {
-    if (!requireAdminContext(req, res)) return;
+    const adminCtx = requireAdminContext(req, res);
+    if (!adminCtx) return;
     const uid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
-    const deviceId = typeof req.body?.deviceId === 'string' ? req.body.deviceId.trim() : '';
-    const rec = vault.users[uid];
+    const deviceId =
+      sanitizeDeviceId(req.body?.deviceId) ||
+      (typeof req.body?.deviceId === 'string' ? req.body.deviceId.trim().slice(0, 128) : '');
+    if (!uid || !deviceId) {
+      res.status(400).json({ error: 'معرّف المستخدم والجهاز مطلوبان.' });
+      return;
+    }
+    if (uid === adminCtx.uid) {
+      res.status(403).json({ error: 'لا يمكن سحب جهاز حساب الأدمن الحالي.' });
+      return;
+    }
+    if (isUidDeleted(uid)) {
+      res.status(404).json({ error: 'تم حذف هذا المستخدم بالفعل.' });
+      return;
+    }
+    let rec: ServerUserRecord | undefined = vault.users[uid];
     if (!rec) {
-      res.status(404).json({ error: 'User not found' });
+      if (req.body?.role === 'admin') {
+        res.status(403).json({ error: 'لا يمكن سحب جهاز حساب الإدارة.' });
+        return;
+      }
+      rec =
+        hydrateAdminTargetUserRecord(
+          uid,
+          req.body?.username,
+          req.body?.trustedDevices,
+          'approved'
+        ) || undefined;
+    }
+    if (!rec) {
+      res.status(404).json({ error: 'المستخدم غير موجود.' });
+      return;
+    }
+    if (rec.role === 'admin') {
+      res.status(403).json({ error: 'لا يمكن سحب جهاز حساب الإدارة.' });
       return;
     }
     rec.trustedDevices = rec.trustedDevices.filter((d) => d.deviceId !== deviceId);
-    rec.trustEpoch += 1; // Invalidate active session cookies immediately
+    rec.deviceEpochs = rec.deviceEpochs || {};
+    rec.revokedDevices = rec.revokedDevices || {};
+    rec.deviceEpochs[deviceId] = getEffectiveDeviceEpoch(rec, deviceId) + 1;
+    rec.revokedDevices[deviceId] = Date.now();
+    for (const [id, c] of activeOtpChallenges.entries()) {
+      if (c.uid === uid && c.deviceId === deviceId) {
+        c.consumed = true;
+        burnedOtpJtis.set(c.jti, c.expiresAt + 300_000);
+        activeOtpChallenges.delete(id);
+      }
+    }
     saveVault(vault, true);
     pushServerActivity({
       uid,
@@ -2574,5 +2760,44 @@ export function registerAuthAndAdminRoutes(app: import('express').Express): void
       deviceId,
     });
     res.json({ ok: true, user: rec });
+  });
+
+  app.post('/api/admin/users/delete', (req, res) => {
+    const adminCtx = requireAdminContext(req, res);
+    if (!adminCtx) return;
+    const uid = typeof req.body?.uid === 'string' ? req.body.uid.trim() : '';
+    if (!uid || !/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) {
+      res.status(400).json({ error: 'معرّف المستخدم غير صالح.' });
+      return;
+    }
+    if (uid === adminCtx.uid) {
+      res.status(403).json({ error: 'لا يمكن حذف حساب الأدمن الحالي.' });
+      return;
+    }
+    const rec = vault.users[uid];
+    if (rec?.role === 'admin' || req.body?.role === 'admin') {
+      res.status(403).json({ error: 'لا يمكن حذف حساب الإدارة.' });
+      return;
+    }
+    const targetUsername =
+      rec?.username || sanitizeUsernameInput(req.body?.username) || uid.slice(0, 12);
+    delete vault.users[uid];
+    vault.deletedUids = vault.deletedUids || {};
+    vault.deletedUids[uid] = Date.now();
+    for (const [id, c] of activeOtpChallenges.entries()) {
+      if (c.uid === uid) {
+        c.consumed = true;
+        burnedOtpJtis.set(c.jti, c.expiresAt + 300_000);
+        activeOtpChallenges.delete(id);
+      }
+    }
+    pushServerActivity({
+      uid,
+      username: targetUsername,
+      eventType: 'user_deleted',
+      summary: `Admin deleted user @${targetUsername}`,
+    });
+    saveVault(vault, true);
+    res.json({ ok: true, deletedUid: uid });
   });
 }

@@ -50,7 +50,7 @@ export function ImportBridgeModal({
 
   useEffect(() => {
     if (!importData) return;
-    setCustomTitle(importData.title || 'فيديو من المتصفح');
+    setCustomTitle(importData.title || t(lang, 'فيديو من المتصفح', 'Video from Browser'));
     setSubtitleUrl('');
     setError('');
     setFilterText('');
@@ -59,7 +59,7 @@ export function ImportBridgeModal({
         ? prev
         : library[0]?.id || ''
     );
-  }, [importData, library]);
+  }, [importData, library, lang]);
 
   useEffect(() => {
     if (!importData || !userId || !selectedMediaId) {
@@ -112,16 +112,38 @@ export function ImportBridgeModal({
   const sourceBadge =
     normalized.sourceType === 'video'
       ? /\.m3u8(\?|$)/i.test(normalized.url)
-        ? 'بث HLS (.m3u8)'
-        : 'فيديو مباشر (.mp4)'
-      : 'صفحة عرض (Embed)';
+        ? t(lang, 'بث HLS (.m3u8)', 'HLS Stream (.m3u8)')
+        : t(lang, 'فيديو مباشر (.mp4)', 'Direct Video (.mp4)')
+      : t(lang, 'صفحة عرض (Embed)', 'Embed Page');
 
   const selectedMedia = library.find((m) => m.id === selectedMediaId) || null;
   const currentSeason =
     seasons.find((s) => s.seasonNumber === selectedSeasonNum) || seasons[0];
 
+  const validateOptionalSubtitleUrl = (rawSub: string): boolean => {
+    const trimmed = rawSub.trim();
+    if (!trimmed) return true;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return true;
+      }
+    } catch {
+      // ignore URL constructor throw
+    }
+    setError(
+      t(
+        lang,
+        'رابط ملف الترجمة غير صالح. أدخل رابطاً يبدأ بـ http:// أو https://',
+        'Invalid subtitle URL. Enter a link starting with http:// or https://'
+      )
+    );
+    return false;
+  };
+
   const handleAttach = async () => {
     if (!selectedMedia || !currentSeason) return;
+    if (!validateOptionalSubtitleUrl(subtitleUrl)) return;
     setIsSubmitting(true);
     setError('');
     try {
@@ -150,12 +172,18 @@ export function ImportBridgeModal({
   };
 
   const handleCreateNew = async () => {
+    const cleanTitle = customTitle.trim();
+    if (!cleanTitle) {
+      setError(t(lang, 'اكتب اسم العمل أولاً.', 'Enter a title first.'));
+      return;
+    }
+    if (!validateOptionalSubtitleUrl(subtitleUrl)) return;
     setIsSubmitting(true);
     setError('');
     try {
       await onCreateNewCard(
         normalized.url,
-        customTitle.trim() || importData.title || 'فيديو من المتصفح',
+        cleanTitle,
         subtitleUrl.trim() || undefined
       );
       onClose();
@@ -174,14 +202,14 @@ export function ImportBridgeModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
-      <div className="relative max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-6 shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur-sm sm:p-4">
+      <div className="relative max-h-[calc(100dvh-1.5rem)] w-full max-w-2xl overflow-y-auto rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-4 shadow-2xl sm:max-h-[90vh] sm:p-6">
         <div className="mb-4 flex items-center justify-between gap-4 border-b border-[color:var(--nyxo-border)] pb-4">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)] text-[color:var(--nyxo-accent)]">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)] text-[color:var(--nyxo-accent)]">
               <Link2 className="h-5 w-5" />
             </div>
-            <div>
+            <div className="min-w-0">
               <h2 className="text-base font-bold text-[color:var(--nyxo-text)]">
                 {t(lang, 'ربط رابط الفيديو الملتقط من إضافة NYXO', 'Attach Captured Video from NYXO Extension')}
               </h2>
@@ -197,7 +225,7 @@ export function ImportBridgeModal({
           <button
             type="button"
             onClick={onClose}
-            className="flex h-9 w-9 items-center justify-center rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] text-[color:var(--nyxo-text-muted)] transition hover:bg-[color:var(--nyxo-surface-2)] hover:text-[color:var(--nyxo-text)]"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] text-[color:var(--nyxo-text-muted)] transition hover:bg-[color:var(--nyxo-surface-2)] hover:text-[color:var(--nyxo-text)] sm:h-9 sm:w-9"
             aria-label={t(lang, 'إغلاق', 'Close')}
           >
             <X className="h-4 w-4" />
@@ -220,14 +248,24 @@ export function ImportBridgeModal({
             {normalized.url}
           </p>
           <div className="relative">
-            <Subtitles className="pointer-events-none absolute right-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[color:var(--nyxo-text-subtle)]" />
+            <Subtitles
+              className={`pointer-events-none absolute top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[color:var(--nyxo-text-subtle)] ${
+                lang === 'ar' ? 'right-3' : 'left-3'
+              }`}
+            />
             <input
-              type="url"
+              type="text"
+              inputMode="url"
               dir="ltr"
               value={subtitleUrl}
-              onChange={(e) => setSubtitleUrl(e.target.value)}
+              onChange={(e) => {
+                setSubtitleUrl(e.target.value);
+                if (error) setError('');
+              }}
               placeholder={t(lang, '(اختياري) رابط ملف ترجمة .srt أو .vtt', '(Optional) .srt or .vtt subtitle URL')}
-              className="w-full rounded-[8px] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] py-2 pr-8 pl-3 text-xs text-[color:var(--nyxo-text)] placeholder:text-[color:var(--nyxo-text-subtle)] focus:border-[color:var(--nyxo-border-strong)] focus:outline-none"
+              className={`min-h-[42px] w-full rounded-[8px] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] py-2 text-xs text-[color:var(--nyxo-text)] placeholder:text-[color:var(--nyxo-text-subtle)] focus:border-[color:var(--nyxo-border-strong)] focus:outline-none sm:min-h-[36px] ${
+                lang === 'ar' ? 'pr-8 pl-3' : 'pl-8 pr-3'
+              }`}
             />
           </div>
         </div>
@@ -245,13 +283,19 @@ export function ImportBridgeModal({
                 {t(lang, '1. ربط بعمل موجود في مكتبتك', '1. Attach to existing library title')}
               </h3>
               <div className="relative w-full sm:w-52">
-                <Search className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[color:var(--nyxo-text-subtle)]" />
+                <Search
+                  className={`pointer-events-none absolute top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[color:var(--nyxo-text-subtle)] ${
+                    lang === 'ar' ? 'right-2.5' : 'left-2.5'
+                  }`}
+                />
                 <input
                   type="text"
                   value={filterText}
                   onChange={(e) => setFilterText(e.target.value)}
                   placeholder={t(lang, 'ابحث داخل مكتبتك...', 'Filter library...')}
-                  className="w-full rounded-[8px] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] py-1.5 pr-8 pl-2.5 text-xs text-[color:var(--nyxo-text)] placeholder:text-[color:var(--nyxo-text-subtle)] focus:border-[color:var(--nyxo-border-strong)] focus:outline-none"
+                  className={`min-h-[40px] w-full rounded-[8px] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] py-1.5 text-xs text-[color:var(--nyxo-text)] placeholder:text-[color:var(--nyxo-text-subtle)] focus:border-[color:var(--nyxo-border-strong)] focus:outline-none sm:min-h-0 ${
+                    lang === 'ar' ? 'pr-8 pl-2.5' : 'pl-8 pr-2.5'
+                  }`}
                 />
               </div>
             </div>
@@ -276,6 +320,7 @@ export function ImportBridgeModal({
                           src={item.posterUrl}
                           alt={item.title}
                           mediaType={item.mediaType}
+                          lang={lang}
                           className="h-full w-full object-cover"
                         />
                       </div>
@@ -362,7 +407,7 @@ export function ImportBridgeModal({
                       type="button"
                       onClick={handleAttach}
                       disabled={isSubmitting}
-                      className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-4 py-2.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] disabled:opacity-50"
+                      className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-4 py-2.5 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] disabled:opacity-50 sm:min-h-[40px]"
                     >
                       {isSubmitting ? (
                         <Loader2 className="h-4 w-4 animate-spin" />
@@ -398,15 +443,18 @@ export function ImportBridgeModal({
             <input
               type="text"
               value={customTitle}
-              onChange={(e) => setCustomTitle(e.target.value)}
+              onChange={(e) => {
+                setCustomTitle(e.target.value);
+                if (error) setError('');
+              }}
               placeholder={t(lang, 'اسم العمل...', 'Title...')}
-              className="min-h-[40px] flex-1 rounded-[8px] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-3 py-2 text-xs text-[color:var(--nyxo-text)] placeholder:text-[color:var(--nyxo-text-subtle)] focus:border-[color:var(--nyxo-border-strong)] focus:outline-none"
+              className="min-h-[44px] flex-1 rounded-[8px] border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] px-3 py-2 text-xs text-[color:var(--nyxo-text)] placeholder:text-[color:var(--nyxo-text-subtle)] focus:border-[color:var(--nyxo-border-strong)] focus:outline-none sm:min-h-[40px]"
             />
             <button
               type="button"
               onClick={handleCreateNew}
               disabled={isSubmitting}
-              className="inline-flex min-h-[40px] shrink-0 items-center justify-center gap-2 rounded-[8px] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)] px-4 py-2 text-xs font-bold text-[color:var(--nyxo-text)] transition hover:bg-[color:var(--nyxo-surface-hover)] disabled:opacity-50 whitespace-nowrap"
+              className="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-2 rounded-[8px] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface-2)] px-4 py-2 text-xs font-bold text-[color:var(--nyxo-text)] transition hover:bg-[color:var(--nyxo-surface-hover)] disabled:opacity-50 whitespace-nowrap sm:min-h-[40px]"
             >
               <Plus className="h-3.5 w-3.5" />
               <span>{t(lang, 'إنشاء بطاقة جديدة', 'Create Card')}</span>

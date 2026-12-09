@@ -104,18 +104,18 @@ export function BulkImportModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-md"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur-md sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="bulk-import-title"
       onClick={onClose}
     >
       <div
-        className="relative max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-6 shadow-2xl"
+        className="relative max-h-[calc(100dvh-1.5rem)] w-full max-w-2xl overflow-y-auto rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-4 shadow-2xl sm:max-h-[90vh] sm:p-6"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-5 flex items-center justify-between gap-4 border-b border-[color:var(--nyxo-border)] pb-4">
-          <div>
+          <div className="min-w-0">
             <h2
               id="bulk-import-title"
               className="text-lg font-extrabold text-[color:var(--nyxo-text)]"
@@ -133,14 +133,14 @@ export function BulkImportModal({
           <button
             type="button"
             onClick={onClose}
-            className="flex h-9 w-9 items-center justify-center rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] text-[color:var(--nyxo-text-muted)] transition hover:bg-[color:var(--nyxo-surface-2)] hover:text-[color:var(--nyxo-text)]"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] text-[color:var(--nyxo-text-muted)] transition hover:bg-[color:var(--nyxo-surface-2)] hover:text-[color:var(--nyxo-text)] sm:h-9 sm:w-9"
             aria-label={t(lang, 'إغلاق', 'Close')}
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <form onSubmit={handleImport} className="space-y-4">
+        <form noValidate onSubmit={handleImport} className="space-y-4">
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <label htmlFor="bulk-import-textarea" className="font-semibold text-[color:var(--nyxo-text)]">
@@ -187,7 +187,7 @@ export function BulkImportModal({
                   key={opt.id}
                   type="button"
                   onClick={() => setDefaultType(opt.id)}
-                  className={`rounded-[8px] px-3 py-1 text-[11px] font-semibold transition ${
+                  className={`min-h-[38px] rounded-[8px] px-3 py-1 text-[11px] font-semibold transition sm:min-h-0 ${
                     defaultType === opt.id
                       ? 'bg-[color:var(--nyxo-text)] text-[color:var(--nyxo-bg)]'
                       : 'border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-surface)] text-[color:var(--nyxo-text-muted)] hover:text-[color:var(--nyxo-text)]'
@@ -213,14 +213,14 @@ export function BulkImportModal({
             <button
               type="button"
               onClick={onClose}
-              className="min-h-[40px] rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] px-4 py-2 text-xs font-medium text-[color:var(--nyxo-text-muted)] hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)]"
+              className="min-h-[44px] rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border)] px-4 py-2 text-xs font-medium text-[color:var(--nyxo-text-muted)] hover:border-[color:var(--nyxo-border-strong)] hover:text-[color:var(--nyxo-text)] sm:min-h-[40px]"
             >
               {t(lang, 'إغلاق', 'Close')}
             </button>
             <button
               type="submit"
-              disabled={isImporting || !rawText.trim()}
-              className="nyxo-ease inline-flex min-h-[40px] items-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-5 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] disabled:opacity-50"
+              disabled={isImporting}
+              className="nyxo-ease inline-flex min-h-[44px] items-center gap-2 rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-5 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)] disabled:opacity-50 sm:min-h-[40px]"
             >
               {isImporting ? (
                 <>

@@ -200,3 +200,165 @@ describe('POST /api/auth/refresh', () => {
     }
   });
 });
+
+describe('Admin device and user management controls', () => {
+  it('enforces admin-only RBAC and handles revoke device, unban, and delete user securely', async () => {
+    const http = await import('node:http');
+    const { createApiApp } = await import('./app.ts');
+    const app = createApiApp();
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    const suffix = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const userUid = `user_mgmt_${suffix}`;
+    const coldUid = `cold_banned_${suffix}`;
+    const adminUid = `admin_uid_${suffix}`;
+
+    try {
+      const adminToken = issueSessionToken({
+        uid: adminUid,
+        username: 'ADMIN',
+        role: 'admin',
+        deviceId: 'admin_dev_123456',
+        epoch: 1,
+      });
+      const regularTokenDev1 = issueSessionToken({
+        uid: userUid,
+        username: 'tarek_dev',
+        role: 'user',
+        deviceId: 'dev_phone_123456',
+        epoch: 1,
+      });
+      const regularTokenDev2 = issueSessionToken({
+        uid: userUid,
+        username: 'tarek_dev',
+        role: 'user',
+        deviceId: 'dev_laptop_654321',
+        epoch: 1,
+      });
+
+      // Hydrate both devices into vault via /api/auth/refresh
+      const refreshDev1 = await fetch(`http://127.0.0.1:${port}/api/auth/refresh`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${regularTokenDev1}`, 'X-Requested-With': 'NYXO' },
+      });
+      expect(refreshDev1.status).toBe(200);
+      const refreshDev2 = await fetch(`http://127.0.0.1:${port}/api/auth/refresh`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${regularTokenDev2}`, 'X-Requested-With': 'NYXO' },
+      });
+      expect(refreshDev2.status).toBe(200);
+
+      // 1. Non-admin gets 403 on all admin management endpoints
+      for (const endpoint of [
+        '/api/admin/devices/revoke',
+        '/api/admin/users/status',
+        '/api/admin/users/delete',
+      ]) {
+        const deniedRes = await fetch(`http://127.0.0.1:${port}${endpoint}`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${regularTokenDev1}`,
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'NYXO',
+          },
+          body: JSON.stringify({ uid: userUid, deviceId: 'dev_phone_123456', status: 'banned' }),
+        });
+        expect(deniedRes.status).toBe(403);
+      }
+
+      // 2. Revoking dev1 requires admin & kicks dev1 immediately while preserving dev2
+      const revokeRes = await fetch(`http://127.0.0.1:${port}/api/admin/devices/revoke`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'NYXO',
+        },
+        body: JSON.stringify({
+          uid: userUid,
+          deviceId: 'dev_phone_123456',
+          username: 'tarek_dev',
+          trustedDevices: [
+            { deviceId: 'dev_phone_123456', label: 'Phone' },
+            { deviceId: 'dev_laptop_654321', label: 'Laptop' },
+          ],
+        }),
+      });
+      expect(revokeRes.status).toBe(200);
+      const revokeJson = await revokeRes.json();
+      expect(revokeJson.user.trustedDevices.map((d: { deviceId: string }) => d.deviceId)).toEqual([
+        'dev_laptop_654321',
+      ]);
+
+      const kickedRefresh = await fetch(`http://127.0.0.1:${port}/api/auth/refresh`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${regularTokenDev1}`, 'X-Requested-With': 'NYXO' },
+      });
+      expect(kickedRefresh.status).toBe(401);
+
+      const intactRefresh = await fetch(`http://127.0.0.1:${port}/api/auth/refresh`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${regularTokenDev2}`, 'X-Requested-With': 'NYXO' },
+      });
+      expect(intactRefresh.status).toBe(200);
+
+      // 3. Cold-instance user can be unbanned cleanly & status restored to approved
+      const unbanColdRes = await fetch(`http://127.0.0.1:${port}/api/admin/users/status`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'NYXO',
+        },
+        body: JSON.stringify({
+          uid: coldUid,
+          status: 'approved',
+          username: 'cold_friend',
+          trustedDevices: [{ deviceId: 'cold_dev_123456', label: 'Safari on iPhone' }],
+        }),
+      });
+      expect(unbanColdRes.status).toBe(200);
+      const unbanColdJson = await unbanColdRes.json();
+      expect(unbanColdJson.user.status).toBe('approved');
+      expect(unbanColdJson.user.username).toBe('cold_friend');
+
+      // 4. Admin cannot delete self
+      const selfDeleteRes = await fetch(`http://127.0.0.1:${port}/api/admin/users/delete`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'NYXO',
+        },
+        body: JSON.stringify({ uid: adminUid }),
+      });
+      expect(selfDeleteRes.status).toBe(403);
+
+      // 5. Deleting user rejects all active sessions immediately and prevents cold fallback
+      const deleteRes = await fetch(`http://127.0.0.1:${port}/api/admin/users/delete`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'NYXO',
+        },
+        body: JSON.stringify({ uid: userUid, username: 'tarek_dev' }),
+      });
+      expect(deleteRes.status).toBe(200);
+
+      const deletedDev2Refresh = await fetch(`http://127.0.0.1:${port}/api/auth/refresh`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${regularTokenDev2}`, 'X-Requested-With': 'NYXO' },
+      });
+      expect(deletedDev2Refresh.status).toBe(401);
+      expect(
+        authenticateApiRequest(createMockRequest({ authorization: `Bearer ${regularTokenDev2}` }))
+      ).toBeNull();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
