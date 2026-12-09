@@ -48,6 +48,12 @@ import {
   type FailedBulkLine,
   type ParsedBulkLine,
 } from './watchlist';
+import {
+  buildAlignmentStorageKey,
+  buildFirestoreAlignmentDocId,
+  sanitizeStoredAlignment,
+  type SubtitleAlignment,
+} from './subtitleAlignment';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -798,6 +804,11 @@ export async function adminDeleteUserFirestore(targetUid: string): Promise<void>
         refsToDelete.push(sDoc.ref);
       }
       refsToDelete.push(mediaDoc.ref);
+    }
+
+    const alignSnap = await getDocs(collection(db, 'users', cleanUid, 'subtitleAlignments'));
+    for (const alignDoc of alignSnap.docs) {
+      refsToDelete.push(alignDoc.ref);
     }
 
     const pendingSnap = await getDocs(
@@ -1692,5 +1703,93 @@ export async function deleteLibraryMedia(userId: string, mediaId: string): Promi
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function loadSubtitleAlignmentFirestore(
+  userId: string,
+  mediaKey: string,
+  subHash: string,
+  sourceKey: string
+): Promise<SubtitleAlignment | null> {
+  if (!userId || !mediaKey || !subHash || subHash === 'empty') return null;
+  const docId = buildFirestoreAlignmentDocId(mediaKey, subHash, sourceKey);
+  const path = `users/${userId}/subtitleAlignments/${docId}`;
+  try {
+    const snap = await getDoc(doc(db, 'users', userId, 'subtitleAlignments', docId));
+    if (!snap.exists()) return null;
+    return sanitizeStoredAlignment(snap.data());
+  } catch (error) {
+    const details = extractFirestoreErrorDetails(error);
+    if (details.code === 'permission-denied' || details.code === 'unauthenticated') {
+      handleFirestoreError(error, OperationType.GET, path);
+    }
+    return null;
+  }
+}
+
+export async function saveSubtitleAlignmentFirestore(
+  userId: string,
+  mediaKey: string,
+  subHash: string,
+  sourceKey: string,
+  alignment: SubtitleAlignment
+): Promise<void> {
+  if (!userId || !mediaKey || !subHash || subHash === 'empty') return;
+  const sanitized = sanitizeStoredAlignment(alignment);
+  if (!sanitized) return;
+
+  const docId = buildFirestoreAlignmentDocId(mediaKey, subHash, sourceKey);
+  const storageKey = buildAlignmentStorageKey(mediaKey, subHash, sourceKey).slice(0, 240);
+  const cleanMediaKey = mediaKey.slice(0, 160) || 'media';
+  const cleanSubHash = (subHash.replace(/[^a-zA-Z0-9_-]/g, '') || 'sub').slice(0, 32);
+  const cleanSourceKey = (sourceKey.replace(/[^a-zA-Z0-9_-]/g, '') || 'src').slice(0, 32);
+  const path = `users/${userId}/subtitleAlignments/${docId}`;
+  const docRef = doc(db, 'users', userId, 'subtitleAlignments', docId);
+
+  try {
+    const existing = await getDoc(docRef);
+    const boundedAnchors = sanitized.anchors.slice(0, 64).map((a) => ({
+      cue: Number(a.cue.toFixed(3)),
+      media: Number(a.media.toFixed(3)),
+    }));
+    const clampedOffset = Math.max(-300, Math.min(300, sanitized.offsetSec));
+    const clampedScale = Math.max(0.85, Math.min(1.18, sanitized.scale));
+    const clampedConfidence = Math.max(0, Math.min(1, sanitized.confidence));
+    const clampedResidual =
+      typeof sanitized.residualSec === 'number'
+        ? Math.max(0, Math.min(300, sanitized.residualSec))
+        : undefined;
+
+    if (!existing.exists()) {
+      await setDoc(docRef, {
+        id: docId,
+        ownerId: userId,
+        storageKey,
+        mediaKey: cleanMediaKey,
+        subHash: cleanSubHash,
+        sourceKey: cleanSourceKey,
+        offsetSec: clampedOffset,
+        scale: clampedScale,
+        anchors: boundedAnchors,
+        source: sanitized.source,
+        confidence: clampedConfidence,
+        ...(clampedResidual !== undefined ? { residualSec: clampedResidual } : {}),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(docRef, {
+        offsetSec: clampedOffset,
+        scale: clampedScale,
+        anchors: boundedAnchors,
+        source: sanitized.source,
+        confidence: clampedConfidence,
+        ...(clampedResidual !== undefined ? { residualSec: clampedResidual } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }

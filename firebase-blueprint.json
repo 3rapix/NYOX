@@ -186,6 +186,42 @@
         "expiresAtMs",
         "createdAt"
       ]
+    },
+    "SubtitleAlignment": {
+      "title": "SubtitleAlignment",
+      "description": "Content-keyed subtitle timing calibration and audio alignment under users/{userId}/subtitleAlignments/{alignmentId}",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storageKey": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "mediaKey": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "subHash": { "type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sourceKey": { "type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "offsetSec": { "type": "number" },
+        "scale": { "type": "number" },
+        "anchors": { "type": "array" },
+        "source": { "type": "string", "enum": ["auto", "manual"] },
+        "confidence": { "type": "number" },
+        "residualSec": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "storageKey",
+        "mediaKey",
+        "subHash",
+        "sourceKey",
+        "offsetSec",
+        "scale",
+        "anchors",
+        "source",
+        "confidence",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -200,6 +236,10 @@
     "/users/{userId}/library/{mediaId}/seasons/{seasonId}": {
       "schema": { "$ref": "#/entities/MediaSeason" },
       "description": "Season episode lists for a library entry"
+    },
+    "/users/{userId}/subtitleAlignments/{alignmentId}": {
+      "schema": { "$ref": "#/entities/SubtitleAlignment" },
+      "description": "Per-user content-keyed subtitle timing calibration and audio alignment"
     },
     "/admin/{docId}": {
       "schema": { "$ref": "#/entities/AdminSecurity" },

@@ -248,6 +248,50 @@ export const DIRTY_DOZEN_CASES: SecurityAssertionCase[] = [
     path: '/pending_otps',
     expected: 'PERMISSION_DENIED',
   },
+  {
+    id: 14,
+    name: 'Shadow ghost field or unbounded anchors rejected on /users/{uid}/subtitleAlignments/{alignmentId}',
+    actor: {
+      uid: 'user_alice',
+      email: 'alice@example.com',
+      email_verified: false,
+      sign_in_provider: 'password',
+    },
+    operation: 'create',
+    path: '/users/user_alice/subtitleAlignments/align_1',
+    payload: {
+      id: 'align_1',
+      ownerId: 'user_alice',
+      storageKey: 'nyxo_sub_align::m1::sub::src',
+      mediaKey: 'm1',
+      subHash: 'sub',
+      sourceKey: 'src',
+      offsetSec: 0,
+      scale: 1,
+      anchors: [],
+      source: 'manual',
+      confidence: 1,
+      adminOverride: true,
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 15,
+    name: 'Cross-user write or invalid doc ID rejected on /users/{uid}/subtitleAlignments/{alignmentId}',
+    actor: {
+      uid: 'user_alice',
+      email: 'alice@example.com',
+      email_verified: false,
+      sign_in_provider: 'password',
+    },
+    operation: 'create',
+    path: '/users/user_bob/subtitleAlignments/nyxo::bad::id',
+    payload: {
+      id: 'nyxo::bad::id',
+      ownerId: 'user_bob',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
 ];
 
 describe('Firestore security rules specification', () => {
@@ -289,6 +333,13 @@ describe('Firestore security rules specification', () => {
     expect(rulesText).toContain('data.order is int && data.order >= 0 && data.order <= 1000000');
     expect(rulesText).toContain("incoming().addedAt == existing().addedAt");
     expect(rulesText).toContain("incoming().finishedAt == null");
+  });
+
+  it('secures subtitleAlignments with owner bounds, scale/offset limits, and immutable keys', () => {
+    expect(rulesText).toContain('function isValidSubtitleAlignment(data, userId, alignmentId)');
+    expect(rulesText).toContain("data.source in ['auto', 'manual']");
+    expect(rulesText).toContain('data.anchors is list && data.anchors.size() <= 64');
+    expect(rulesText).toContain('match /subtitleAlignments/{alignmentId}');
   });
 });
 

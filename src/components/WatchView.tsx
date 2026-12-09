@@ -614,23 +614,28 @@ export function WatchView({
     '';
 
   const handleResyncSubtitles = useCallback(
-    async (opts?: { currentTimeSec?: number; currentOffsetSec?: number; silent?: boolean }) => {
+    async (opts?: {
+      cueIntervals?: Array<{ start: number; end: number }>;
+      allowSwitch?: boolean;
+      hasManualAlignment?: boolean;
+      silent?: boolean;
+    }) => {
       if (!currentEpisode || isArabicOrigin) {
         return {
           ok: false,
+          status: 'error' as const,
+          reason: 'unavailable',
           message: t(lang, 'لا يتوفر ضبط مزامنة للعمل الحالي.', 'Sync unavailable for this title.'),
         };
       }
       if (!opts?.silent) setIsResyncingSubtitles(true);
       try {
-        if (activeSubtitleUrl && !opts?.silent) {
-          triedSubUrlsRef.current.add(activeSubtitleUrl);
-        }
         const matchedTrack = availableSubtitles.find((s) => s.vttUrl === activeSubtitleUrl);
         const res = await apiFetch('/api/media/subtitles/resync', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            mediaId: media.id,
             imdbId: epImdbId,
             tmdbId: epTmdbId,
             title: epSubTitleQuery,
@@ -638,43 +643,103 @@ export function WatchView({
             seasonNumber: streamSeasonNumber,
             episodeNumber: streamEpisodeNumber,
             preferredLang: preferredSubLang,
-            currentVttUrl: activeSubtitleUrl,
-            currentRawUrl: matchedTrack?.rawUrl || '',
-            currentTimeSec: opts?.currentTimeSec,
-            currentOffsetSec: opts?.currentOffsetSec,
-            triedVttUrls: opts?.silent ? [] : Array.from(triedSubUrlsRef.current),
-            sourceUrl: activeSourceType === 'video' ? activeSourceUrl : '',
+            subtitleId: matchedTrack?.id || '',
+            vttUrl: activeSubtitleUrl,
+            rawUrl: matchedTrack?.rawUrl || '',
+            streamUrl: activeSourceType === 'video' ? activeSourceUrl : '',
+            cueIntervals: opts?.cueIntervals,
+            allowSwitch: Boolean(opts?.allowSwitch),
+            hasManualAlignment: Boolean(opts?.hasManualAlignment),
           }),
         });
-        const data = await res.json().catch(() => ({}));
-        if (!opts?.silent && Array.isArray(data.subtitles) && data.subtitles.length > 0) {
+        let data = await res.json().catch(() => ({}));
+
+        // Poll async background job when server takes > 5s
+        if (data?.status === 'pending' && typeof data.jobId === 'string' && data.jobId) {
+          const jobId = data.jobId;
+          for (let attempt = 0; attempt < 38; attempt++) {
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 1200));
+            const statusRes = await apiFetch(
+              `/api/media/subtitles/resync/status?jobId=${encodeURIComponent(jobId)}`
+            );
+            const statusData = await statusRes.json().catch(() => ({}));
+            if (statusRes.status === 404) {
+              data = {
+                status: 'error',
+                reason: 'audio_unreachable',
+                message:
+                  typeof statusData?.error === 'string'
+                    ? statusData.error
+                    : 'طلب المزامنة غير موجود أو انتهت صلاحيته.',
+              };
+              break;
+            }
+            if (statusData?.status === 'done' || statusData?.status === 'error') {
+              data = statusData;
+              break;
+            }
+          }
+          if (data?.status === 'pending') {
+            data = {
+              status: 'error',
+              reason: 'audio_unreachable',
+              message: 'تعذر الوصول إلى صوت البث من المصدر الحالي، تم الإبقاء على التوقيت كما هو.',
+            };
+          }
+        }
+
+        if (!opts?.silent && Array.isArray(data?.subtitles) && data.subtitles.length > 0) {
           setAvailableSubtitles(data.subtitles);
         }
-        const sameRawTrack =
-          Boolean(matchedTrack?.rawUrl && data.subtitle?.rawUrl === matchedTrack.rawUrl) &&
-          typeof data.recommendedOffsetSec === 'number';
-        if (!opts?.silent && data.subtitle?.vttUrl && !sameRawTrack) {
-          triedSubUrlsRef.current.add(data.subtitle.vttUrl);
-          setResyncedSubUrl(data.subtitle.vttUrl);
+
+        if (data?.status === 'done' && Array.isArray(data.anchors)) {
+          return {
+            ok: true,
+            status: 'done' as const,
+            action: typeof data.action === 'string' ? data.action : 'aligned',
+            anchors: data.anchors,
+            scale: typeof data.scale === 'number' ? data.scale : 1,
+            offsetSec: typeof data.offsetSec === 'number' ? data.offsetSec : 0,
+            residualSec: typeof data.residualSec === 'number' ? data.residualSec : undefined,
+            confidence: typeof data.confidence === 'number' ? data.confidence : 0,
+            cached: Boolean(data.cached),
+            proposedAlternative:
+              opts?.allowSwitch && !opts?.hasManualAlignment && data.subtitle?.vttUrl
+                ? (data.subtitle as SubtitleTrackOption)
+                : null,
+            message: translateResyncMessage(
+              typeof data.message === 'string' ? data.message : '',
+              lang
+            ),
+          };
         }
+
         return {
-          ok: Boolean(data.subtitle?.vttUrl || typeof data.recommendedOffsetSec === 'number'),
-          action: data.action as string | undefined,
-          recommendedOffsetSec:
-            typeof data.recommendedOffsetSec === 'number'
-              ? data.recommendedOffsetSec
-              : undefined,
-          confidence: typeof data.confidence === 'number' ? data.confidence : undefined,
-          sameRawTrack,
+          ok: false,
+          status: 'error' as const,
+          action: typeof data?.action === 'string' ? data.action : 'unavailable',
+          reason: typeof data?.reason === 'string' ? data.reason : 'audio_unreachable',
+          proposedAlternative:
+            opts?.allowSwitch && !opts?.hasManualAlignment && data?.subtitle?.vttUrl
+              ? (data.subtitle as SubtitleTrackOption)
+              : null,
           message: translateResyncMessage(
-            typeof data.message === 'string' ? data.message : '',
+            typeof data?.message === 'string'
+              ? data.message
+              : 'تعذر الوصول إلى صوت البث من المصدر الحالي، تم الإبقاء على التوقيت كما هو.',
             lang
           ),
         };
       } catch {
         return {
           ok: false,
-          message: t(lang, 'تعذر فحص مزامنة الترجمة حالياً.', 'Subtitle sync unavailable.'),
+          status: 'error' as const,
+          reason: 'audio_unreachable',
+          message: t(
+            lang,
+            'تعذر الوصول إلى صوت البث من المصدر الحالي، تم الإبقاء على التوقيت كما هو.',
+            'Could not reach stream audio from the current source; timing left unchanged.'
+          ),
         };
       } finally {
         if (!opts?.silent) setIsResyncingSubtitles(false);
@@ -685,6 +750,7 @@ export function WatchView({
       isArabicOrigin,
       activeSubtitleUrl,
       availableSubtitles,
+      media.id,
       epImdbId,
       epTmdbId,
       epSubTitleQuery,
@@ -803,6 +869,8 @@ export function WatchView({
       ) : (
         <NyxoPlayer
           title={media.title}
+          mediaKey={`${media.id}::s${streamSeasonNumber}e${streamEpisodeNumber}`}
+          userId={userId}
           episodeBadge={episodeBadge}
           lang={lang}
           sourceUrl={activeSourceUrl}

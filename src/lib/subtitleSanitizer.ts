@@ -191,19 +191,23 @@ export function cleanSubtitleCueText(raw: string): string {
 }
 
 const PROMO_DOMAIN_RE =
-  /flickystream|tbcpl\.lol|watch free movies|watch online movies|osdb\.link|opensubtitles\.(?:org|com)|ai\.opensubtitles|subscene\.com|dvd4arab|maktoob\.com|yifysubtitles|addic7ed|podnapisi|allsubs\.org|subf2m|sub-titles\.net|advertise your product|support us and become vip|do you want subtitles for any video/i;
+  /getray\.app|flickystream|tbcpl\.lol|watch free movies|watch online movies|osdb\.link|opensubtitles|subscene|dvd4arab|maktoob\.com|yifysubtitles|addic7ed|podnapisi|allsubs\.org|subf2m|sub-titles\.net|advertise your product|support us and become vip|do you want subtitles for any video/i;
 
 const ARABIC_PROMO_NAG_RE =
-  /(?:أدعمنا|ادعمنا|رجاء\s*قم\s*بتقييم|ساعد\s*ال[أا]خرين|ل[إا]زالة\s*جميع\s*ال[إا]علانات|عضو\s*مميز).{0,100}(?:الترجمة|الترجمه|إعلانات|اعلانات|أفضل|الافضل|موقع|%url%|url%)/i;
+  /(?:اشترك|تابعنا|(?:أدعمنا|ادعمنا|رجاء\s*قم\s*بتقييم|ساعد\s*ال[أا]خرين|ل[إا]زالة\s*جميع\s*ال[إا]علانات|عضو\s*مميز).{0,100}(?:الترجمة|الترجمه|إعلانات|اعلانات|أفضل|الافضل|موقع|%url%|url%))/i;
 
 const ARABIC_CREDIT_SPAM_RE =
   /(?:ترجمة\s*مستخرجة\s*من|تم[\u0651]?\s*ت\s*الترجمة\s*بواسطة|ت[ـ\s]*ع[ـ\s]*د[ـ\s]*ي[ـ\s]*ل\s*ال[ـ\s]*ت[ـ\s]*و[ـ\s]*ق[ـ\s]*ي[ـ\s]*ت|\|\|@|@\s*[A-Za-z0-9_.\s-]{2,}\s*@)/i;
+
+const BARE_URL_RE =
+  /(?:https?:\/\/|www\.)\S+|(?:^|\s)(?:[a-z0-9-]+\.)+(?:app|com|net|org|io|tv|me|cc|xyz|co|info|biz|site|online|vip|lol)(?:\/\S*)?(?:\s|$)/i;
 
 export function isSubtitlePromoOrAdBlock(blockOrText: string): boolean {
   if (!blockOrText) return false;
   if (PROMO_DOMAIN_RE.test(blockOrText)) return true;
   if (ARABIC_PROMO_NAG_RE.test(blockOrText)) return true;
   if (/%url%|url%/i.test(blockOrText)) return true;
+  if (BARE_URL_RE.test(blockOrText)) return true;
 
   const plain = cleanSubtitleCueText(blockOrText)
     .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
@@ -226,3 +230,48 @@ export function isSubtitlePromoOrAdBlock(blockOrText: string): boolean {
 
   return false;
 }
+
+/**
+ * Drops known advert/promo cues (plus any immediately following empty cue),
+ * leaving all non-advert cue blocks byte-identical.
+ */
+export function filterAdvertCuesPreservingOthers(rawVttOrSrt: string): string {
+  if (!rawVttOrSrt) return rawVttOrSrt;
+  const sepRe = /\r?\n\r?\n+/;
+  const lineBreak = rawVttOrSrt.includes('\r\n') ? '\r\n' : '\n';
+  const blocks = rawVttOrSrt.split(sepRe);
+  const kept: string[] = [];
+  let droppedAdPrev = false;
+
+  for (const block of blocks) {
+    const lines = block.split(/\r?\n/);
+    const timingIdx = lines.findIndex((l) => l.includes('-->'));
+    if (timingIdx === -1) {
+      // Preserve WEBVTT header / STYLE / NOTE blocks verbatim
+      kept.push(block);
+      droppedAdPrev = false;
+      continue;
+    }
+
+    const payloadRaw = lines.slice(timingIdx + 1).join('\n');
+    const isPayloadEmpty = payloadRaw.replace(/<[^>]+>/g, '').trim().length === 0;
+    if (droppedAdPrev && isPayloadEmpty) {
+      droppedAdPrev = false;
+      continue;
+    }
+    if (isPayloadEmpty) {
+      droppedAdPrev = false;
+      continue;
+    }
+    if (isSubtitlePromoOrAdBlock(payloadRaw)) {
+      droppedAdPrev = true;
+      continue;
+    }
+
+    droppedAdPrev = false;
+    kept.push(block);
+  }
+
+  return kept.join(`${lineBreak}${lineBreak}`);
+}
+

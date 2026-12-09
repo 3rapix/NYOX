@@ -11,8 +11,11 @@ import {
   findWatchSourcesWithStatus,
   generateNaturalArabicVtt,
   getCachedTranslatedVtt,
-  resyncSubtitlesForMedia,
 } from './mediaDiscovery.ts';
+import {
+  getResyncJobStatus,
+  startOrAwaitResyncJob,
+} from './subtitleAligner.ts';
 import type { MediaType } from '../src/types/media.ts';
 import {
   cleanSubtitleCueText,
@@ -399,57 +402,128 @@ export function createApiApp(): express.Express {
 
   app.post('/api/media/subtitles/resync', async (req, res) => {
     try {
+      const uid =
+        (req as express.Request & { nyxoAuth?: { uid?: string } }).nyxoAuth?.uid || 'anon';
       const imdbId = typeof req.body?.imdbId === 'string' ? req.body.imdbId.trim() : '';
       const tmdbId = typeof req.body?.tmdbId === 'string' ? req.body.tmdbId.trim() : '';
       const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+      const mediaId = typeof req.body?.mediaId === 'string' ? req.body.mediaId.trim() : '';
       const mediaType = (req.body?.mediaType || 'movie') as MediaType;
       const seasonNumber = req.body?.seasonNumber ? Number(req.body.seasonNumber) : 1;
       const episodeNumber = req.body?.episodeNumber ? Number(req.body.episodeNumber) : 1;
       const preferredLang =
         typeof req.body?.preferredLang === 'string' ? req.body.preferredLang : 'ar';
+      const subtitleId =
+        typeof req.body?.subtitleId === 'string' ? req.body.subtitleId.trim() : '';
       const currentVttUrl =
-        typeof req.body?.currentVttUrl === 'string' ? req.body.currentVttUrl.trim() : '';
+        typeof req.body?.vttUrl === 'string'
+          ? req.body.vttUrl.trim()
+          : typeof req.body?.currentVttUrl === 'string'
+          ? req.body.currentVttUrl.trim()
+          : '';
       const currentRawUrl =
-        typeof req.body?.currentRawUrl === 'string' ? req.body.currentRawUrl.trim() : '';
-      const currentTimeSec =
-        typeof req.body?.currentTimeSec === 'number' && Number.isFinite(req.body.currentTimeSec)
-          ? Math.max(0, req.body.currentTimeSec)
-          : undefined;
-      const currentOffsetSec =
-        typeof req.body?.currentOffsetSec === 'number' && Number.isFinite(req.body.currentOffsetSec)
-          ? req.body.currentOffsetSec
-          : undefined;
-      const sourceUrl =
-        typeof req.body?.sourceUrl === 'string' ? req.body.sourceUrl.trim() : '';
-      const triedVttUrls = Array.isArray(req.body?.triedVttUrls)
-        ? req.body.triedVttUrls.filter((x: unknown): x is string => typeof x === 'string').slice(0, 20)
-        : [];
+        typeof req.body?.rawUrl === 'string'
+          ? req.body.rawUrl.trim()
+          : typeof req.body?.currentRawUrl === 'string'
+          ? req.body.currentRawUrl.trim()
+          : '';
+      const streamUrl =
+        typeof req.body?.streamUrl === 'string'
+          ? req.body.streamUrl.trim()
+          : typeof req.body?.sourceUrl === 'string'
+          ? req.body.sourceUrl.trim()
+          : '';
+      const allowSwitch = req.body?.allowSwitch === true;
+      const hasManualAlignment = req.body?.hasManualAlignment === true;
+      const cueStarts = Array.isArray(req.body?.cueStarts)
+        ? req.body.cueStarts
+            .filter((n: unknown): n is number => typeof n === 'number' && Number.isFinite(n))
+            .slice(0, 6000)
+        : undefined;
+      const cueIntervals = Array.isArray(req.body?.cueIntervals)
+        ? req.body.cueIntervals
+            .filter(
+              (c: unknown): c is { start: number; end: number } =>
+                Boolean(
+                  c &&
+                    typeof c === 'object' &&
+                    typeof (c as { start?: unknown }).start === 'number' &&
+                    typeof (c as { end?: unknown }).end === 'number'
+                )
+            )
+            .slice(0, 6000)
+        : undefined;
 
-      const result = await resyncSubtitlesForMedia({
-        imdbId,
-        tmdbId,
-        title,
-        mediaType,
-        seasonNumber,
-        episodeNumber,
-        preferredLang,
-        currentVttUrl,
-        currentRawUrl,
-        currentTimeSec,
-        currentOffsetSec,
-        triedVttUrls,
-        sourceUrl,
-      });
+      const result = await startOrAwaitResyncJob(
+        {
+          uid,
+          mediaId,
+          imdbId,
+          tmdbId,
+          title,
+          mediaType,
+          seasonNumber,
+          episodeNumber,
+          preferredLang,
+          subtitleId,
+          vttUrl: currentVttUrl,
+          rawUrl: currentRawUrl,
+          streamUrl,
+          cueStarts,
+          cueIntervals,
+          allowSwitch,
+          hasManualAlignment,
+        },
+        allowSwitch && !hasManualAlignment
+          ? {
+              allowSwitchResolver: async () => {
+                const tracks = await findSubtitlesForMedia({
+                  imdbId,
+                  tmdbId,
+                  title,
+                  mediaType,
+                  seasonNumber,
+                  episodeNumber,
+                  preferredLang,
+                });
+                const nextAlt =
+                  tracks.find(
+                    (t) =>
+                      t.vttUrl !== currentVttUrl &&
+                      (!currentRawUrl || t.rawUrl !== currentRawUrl)
+                  ) || null;
+                return { subtitle: nextAlt, subtitles: tracks };
+              },
+            }
+          : undefined
+      );
+
+      if (result.status === 'pending') {
+        res.status(202).json(result);
+        return;
+      }
       res.json(result);
     } catch (error) {
       console.error('Subtitle resync error:', error);
       res.status(500).json({
-        subtitle: null,
-        subtitles: [],
+        status: 'error',
         action: 'unavailable',
+        reason: 'audio_unreachable',
         message: 'تعذر فحص مزامنة الترجمة حالياً. حاول مجدداً.',
       });
     }
+  });
+
+  app.get('/api/media/subtitles/resync/status', (req, res) => {
+    const uid =
+      (req as express.Request & { nyxoAuth?: { uid?: string } }).nyxoAuth?.uid || 'anon';
+    const jobId = typeof req.query.jobId === 'string' ? req.query.jobId.trim() : '';
+    const status = getResyncJobStatus(jobId, uid);
+    if (status.status === 'not_found') {
+      res.status(404).json({ error: 'طلب المزامنة غير موجود أو انتهت صلاحيته.' });
+      return;
+    }
+    res.json(status);
   });
 
   // Short-TTL cache for rewritten .m3u8 playlists to keep ABR/seek transitions instant
@@ -950,16 +1024,70 @@ export function createApiApp(): express.Express {
         return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
       };
 
+      const isAlreadyVtt = /^\s*WEBVTT\b/i.test(text);
+      if (isAlreadyVtt && Math.abs(shiftSec) < 0.05) {
+        const cleanVtt = text
+          .split(/\n{2,}/)
+          .reduce<string[]>((acc, block, idx, arr) => {
+            const lines = block.split('\n');
+            const timingIdx = lines.findIndex((l) => l.includes('-->'));
+            if (timingIdx === -1) {
+              acc.push(block);
+              return acc;
+            }
+            const rawPayload = lines.slice(timingIdx + 1).join('\n');
+            if (!rawPayload.trim()) {
+              return acc;
+            }
+            if (isSubtitlePromoOrAdBlock(rawPayload)) {
+              const nextBlock = arr[idx + 1];
+              if (nextBlock) {
+                const nextLines = nextBlock.split('\n');
+                const nextTimingIdx = nextLines.findIndex((l) => l.includes('-->'));
+                if (
+                  nextTimingIdx !== -1 &&
+                  !nextLines.slice(nextTimingIdx + 1).join('\n').trim()
+                ) {
+                  arr[idx + 1] = '';
+                }
+              }
+              return acc;
+            }
+            acc.push(block);
+            return acc;
+          }, [])
+          .filter((b, i) => i === 0 || b.trim().length > 0)
+          .join('\n\n');
+        res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.send(cleanVtt);
+        return;
+      }
+
       const cleanBlocks: string[] = [];
+      let droppedAdPrev = false;
       for (const block of text.split(/\n{2,}/)) {
-        const lines = block.split('\n').map((l) => l.trim()).filter(Boolean);
+        const lines = block.split('\n');
         const timingIdx = lines.findIndex((l) => l.includes('-->'));
-        if (timingIdx === -1) continue;
+        if (timingIdx === -1) {
+          droppedAdPrev = false;
+          continue;
+        }
 
         const rawPayload = lines.slice(timingIdx + 1).join('\n');
-        if (isSubtitlePromoOrAdBlock(rawPayload)) continue;
-        const cleanedPayload = cleanSubtitleCueText(rawPayload);
-        if (!cleanedPayload) continue;
+        if (droppedAdPrev && !rawPayload.replace(/<[^>]+>/g, '').trim()) {
+          droppedAdPrev = false;
+          continue;
+        }
+        if (isSubtitlePromoOrAdBlock(rawPayload)) {
+          droppedAdPrev = true;
+          continue;
+        }
+        if (!cleanSubtitleCueText(rawPayload)) {
+          droppedAdPrev = false;
+          continue;
+        }
+        droppedAdPrev = false;
 
         const timingRaw = lines[timingIdx].replace(/(\d{1,2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
         const [startRaw, endRest] = timingRaw.split('-->');
@@ -975,12 +1103,12 @@ export function createApiApp(): express.Express {
           const timingLine = `${formatVttSec(Math.max(0, nextStart))} --> ${formatVttSec(nextEnd)}${
             extraSettings ? ` ${extraSettings}` : ''
           }`;
-          cleanBlocks.push(`${timingLine}\n${cleanedPayload}`);
+          cleanBlocks.push(`${timingLine}\n${rawPayload.trimEnd()}`);
         } else {
           const timingLine = `${startRaw.trim()} --> ${endRaw}${
             extraSettings ? ` ${extraSettings}` : ''
           }`;
-          cleanBlocks.push(`${timingLine}\n${cleanedPayload}`);
+          cleanBlocks.push(`${timingLine}\n${rawPayload.trimEnd()}`);
         }
       }
 

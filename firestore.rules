@@ -220,6 +220,35 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidSubtitleAlignment(data, userId, alignmentId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'storageKey', 'mediaKey', 'subHash', 'sourceKey',
+          'offsetSec', 'scale', 'anchors', 'source', 'confidence', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'storageKey', 'mediaKey', 'subHash', 'sourceKey',
+          'offsetSec', 'scale', 'anchors', 'source', 'confidence', 'residualSec',
+          'createdAt', 'updatedAt'
+        ])
+        && data.id == alignmentId
+        && isValidId(data.id)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.storageKey is string && data.storageKey.size() >= 1 && data.storageKey.size() <= 240
+        && data.mediaKey is string && data.mediaKey.size() >= 1 && data.mediaKey.size() <= 160
+        && data.subHash is string && data.subHash.size() >= 1 && data.subHash.size() <= 32 && data.subHash.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.sourceKey is string && data.sourceKey.size() >= 1 && data.sourceKey.size() <= 32 && data.sourceKey.matches('^[a-zA-Z0-9_\\-]+$')
+        && (data.offsetSec is int || data.offsetSec is float) && data.offsetSec >= -300 && data.offsetSec <= 300
+        && (data.scale is int || data.scale is float) && data.scale >= 0.85 && data.scale <= 1.18
+        && data.anchors is list && data.anchors.size() <= 64
+        && (data.anchors.size() == 0 || (data.anchors[0] is map && data.anchors[0].keys().hasOnly(['cue', 'media']) && data.anchors[0].keys().hasAll(['cue', 'media'])))
+        && data.source in ['auto', 'manual']
+        && (data.confidence is int || data.confidence is float) && data.confidence >= 0 && data.confidence <= 1
+        && (!('residualSec' in data) || ((data.residualSec is int || data.residualSec is float) && data.residualSec >= 0 && data.residualSec <= 300))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // Admin PIN Hash Vault (Admin-only)
     match /admin/{docId} {
       allow get: if isValidId(docId) && isAdmin();
@@ -435,6 +464,32 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['episodes', 'episodeCount', 'subtitleStatus', 'updatedAt']);
           allow delete: if isValidId(userId) && isValidId(mediaId) && isValidId(seasonId) && (isOwnerNotBanned(userId) || isAdmin());
         }
+      }
+
+      // Per-user content-keyed subtitle timing calibration & audio alignment
+      match /subtitleAlignments/{alignmentId} {
+        allow get: if isValidId(userId) && isValidId(alignmentId) && (isOwnerNotBanned(userId) || isAdmin());
+        allow list: if isAdmin() || (isOwnerNotBanned(userId) && resource.data.ownerId == request.auth.uid);
+        allow create: if isValidId(userId) && isValidId(alignmentId)
+          && isOwnerNotBanned(userId)
+          && isValidSubtitleAlignment(incoming(), userId, alignmentId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(alignmentId)
+          && isOwnerNotBanned(userId)
+          && isValidSubtitleAlignment(incoming(), userId, alignmentId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().storageKey == existing().storageKey
+          && incoming().mediaKey == existing().mediaKey
+          && incoming().subHash == existing().subHash
+          && incoming().sourceKey == existing().sourceKey
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'offsetSec', 'scale', 'anchors', 'source', 'confidence', 'residualSec', 'updatedAt'
+          ]);
+        allow delete: if isValidId(userId) && isValidId(alignmentId) && (isOwnerNotBanned(userId) || isAdmin());
       }
     }
   }

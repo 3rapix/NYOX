@@ -30,6 +30,26 @@ import {
   decodeSubtitleBuffer,
   isSubtitlePromoOrAdBlock,
 } from '../lib/subtitleSanitizer';
+import { loadSubtitleAlignmentFirestore, saveSubtitleAlignmentFirestore } from '../lib/firebase';
+import {
+  carryOverAlignmentForSourceSwitch,
+  computeSourceKey,
+  computeSubHash,
+  createDefaultAlignment,
+  DRIFT_RECHECK_INTERVAL_MS,
+  editAlignmentOffsetOnly,
+  formatCalibrationSummary,
+  isNonTrivialAlignment,
+  loadAlignmentFromLocalStorage,
+  mapMediaToCueTime,
+  rebaseAlignmentForTrackSwitch,
+  recordCalibrationPoint,
+  saveAlignmentToLocalStorage,
+  shouldAutoApplyServerAlignment,
+  SILENT_DRIFT_MIN_DELTA_SEC,
+  type AlignmentAnchor,
+  type SubtitleAlignment,
+} from '../lib/subtitleAlignment';
 import { t, translateResyncMessage, translateSubtitleMetaToken, type AppLang } from '../lib/i18n';
 
 export type SourceErrorKind =
@@ -41,15 +61,23 @@ export type SourceErrorKind =
 
 export interface SubtitleResyncResult {
   ok: boolean;
+  status?: 'done' | 'error' | 'pending';
   action?: string;
-  recommendedOffsetSec?: number;
+  anchors?: AlignmentAnchor[];
+  scale?: number;
+  offsetSec?: number;
+  residualSec?: number;
   confidence?: number;
-  sameRawTrack?: boolean;
+  cached?: boolean;
+  reason?: string;
+  proposedAlternative?: SubtitleTrackOption | null;
   message: string;
 }
 
 interface NyxoPlayerProps {
   title: string;
+  mediaKey?: string;
+  userId?: string;
   episodeBadge?: string;
   sourceUrl: string;
   sourceType: SourceType;
@@ -72,8 +100,9 @@ interface NyxoPlayerProps {
     lang: string
   ) => Promise<{ ok: boolean; message?: string } | void> | void;
   onResyncSubtitles?: (opts?: {
-    currentTimeSec?: number;
-    currentOffsetSec?: number;
+    cueIntervals?: Array<{ start: number; end: number }>;
+    allowSwitch?: boolean;
+    hasManualAlignment?: boolean;
     silent?: boolean;
   }) => Promise<SubtitleResyncResult | void>;
   onSearchSources?: () => void;
@@ -157,6 +186,7 @@ function parseSubtitleCues(rawText: string): VttCue[] {
   const normalized = rawText.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
   const blocks = normalized.split(/\n{2,}/);
   const cues: VttCue[] = [];
+  let droppedAdPrev = false;
 
   for (const block of blocks) {
     const lines = block
@@ -175,8 +205,16 @@ function parseSubtitleCues(rawText: string): VttCue[] {
     const start = parseSubtitleTimestamp(startRaw);
     const end = parseSubtitleTimestamp(endRaw);
     const rawBody = lines.slice(timingIdx + 1).join('\n');
-    if (isSubtitlePromoOrAdBlock(rawBody)) continue;
+    if (isSubtitlePromoOrAdBlock(rawBody)) {
+      droppedAdPrev = true;
+      continue;
+    }
     const text = cleanSubtitleCueText(rawBody);
+    if (droppedAdPrev && !text) {
+      droppedAdPrev = false;
+      continue;
+    }
+    droppedAdPrev = false;
 
     if (text && end >= start) {
       cues.push({ start, end, text });
@@ -185,9 +223,6 @@ function parseSubtitleCues(rawText: string): VttCue[] {
   cues.sort((a, b) => a.start - b.start || a.end - b.end);
   return cues;
 }
-
-const AUTO_VIDEO_SUB_LEAD_SEC = 0.05;
-const AUTO_EMBED_SUB_LEAD_SEC = 0.08;
 
 function findCueTextAtTime(cues: VttCue[], t: number): string {
   if (cues.length === 0) return '';
@@ -221,6 +256,45 @@ function findCueTextAtTime(cues: VttCue[], t: number): string {
   return active.join('\n');
 }
 
+function findActiveOrNearestCueForCalibration(cues: VttCue[], t: number): VttCue | null {
+  if (cues.length === 0) return null;
+  const target = Math.max(0, t);
+
+  let lo = 0;
+  let hi = cues.length - 1;
+  let rightMostIdx = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cues[mid].start <= target) {
+      rightMostIdx = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  const scanStart = Math.max(0, rightMostIdx - 6);
+  const scanEnd = Math.min(cues.length - 1, Math.max(0, rightMostIdx + 2));
+  for (let i = scanStart; i <= scanEnd; i++) {
+    const c = cues[i];
+    if (target >= c.start && target <= c.end) {
+      return c;
+    }
+  }
+
+  let best: VttCue | null = null;
+  let bestDist = 4.0;
+  for (let i = scanStart; i <= scanEnd; i++) {
+    const c = cues[i];
+    const dist = target < c.start ? c.start - target : target > c.end ? target - c.end : 0;
+    if (dist <= bestDist) {
+      bestDist = dist;
+      best = c;
+    }
+  }
+  return best;
+}
+
 interface AutoSubtitleLayerProps {
   videoRef: RefObject<HTMLVideoElement | null>;
   sourceType: SourceType;
@@ -230,7 +304,7 @@ interface AutoSubtitleLayerProps {
   subSizeClass: string;
   frameBounds: VideoFrameBounds;
   embedTime: number;
-  offsetSec: number;
+  alignment: SubtitleAlignment;
   lang: AppLang;
 }
 
@@ -243,7 +317,7 @@ const AutoSubtitleLayer = memo(function AutoSubtitleLayer({
   subSizeClass,
   frameBounds,
   embedTime,
-  offsetSec,
+  alignment,
   lang,
 }: AutoSubtitleLayerProps) {
   const [activeCueText, setActiveCueText] = useState('');
@@ -255,7 +329,7 @@ const AutoSubtitleLayer = memo(function AutoSubtitleLayer({
     }
 
     if (sourceType !== 'video') {
-      const next = findCueTextAtTime(cues, embedTime + AUTO_EMBED_SUB_LEAD_SEC + offsetSec);
+      const next = findCueTextAtTime(cues, mapMediaToCueTime(embedTime, alignment));
       setActiveCueText((prev) => (prev === next ? prev : next));
       return;
     }
@@ -264,7 +338,7 @@ const AutoSubtitleLayer = memo(function AutoSubtitleLayer({
     if (!v) return;
 
     const syncNow = () => {
-      const next = findCueTextAtTime(cues, v.currentTime + AUTO_VIDEO_SUB_LEAD_SEC + offsetSec);
+      const next = findCueTextAtTime(cues, mapMediaToCueTime(v.currentTime, alignment));
       setActiveCueText((prev) => (prev === next ? prev : next));
     };
 
@@ -322,7 +396,7 @@ const AutoSubtitleLayer = memo(function AutoSubtitleLayer({
       v.removeEventListener('pause', onPauseOrEnd);
       v.removeEventListener('ended', onPauseOrEnd);
     };
-  }, [videoRef, sourceType, cues, subEnabled, embedTime, offsetSec]);
+  }, [videoRef, sourceType, cues, subEnabled, embedTime, alignment]);
 
   const hasExistingCues = cues.length > 0;
   if (!subEnabled || (!activeCueText && (!subLoading || hasExistingCues))) {
@@ -356,6 +430,8 @@ const AutoSubtitleLayer = memo(function AutoSubtitleLayer({
 
 export function NyxoPlayer({
   title,
+  mediaKey,
+  userId,
   episodeBadge,
   sourceUrl,
   sourceType,
@@ -435,13 +511,31 @@ export function NyxoPlayer({
   const [subSize, setSubSize] = useState<SubtitleSize>('md');
   const [showSubMenu, setShowSubMenu] = useState(false);
   const subMenuContainerRef = useRef<HTMLDivElement | null>(null);
-  const [subtitleOffsetSec, setSubtitleOffsetSec] = useState(0);
-  const [detectedDriftPrompt, setDetectedDriftPrompt] = useState<{
-    recommendedOffsetSec: number;
+  const effectiveMediaKey = mediaKey || episodeSessionKey;
+  const [subHash, setSubHash] = useState('empty');
+  const [alignment, setAlignment] = useState<SubtitleAlignment>(() => createDefaultAlignment());
+  const alignmentRef = useRef<SubtitleAlignment>(alignment);
+  alignmentRef.current = alignment;
+  const [calibrationMessage, setCalibrationMessage] = useState('');
+  const [alignmentErrorMsg, setAlignmentErrorMsg] = useState('');
+  const [pendingServerSuggestion, setPendingServerSuggestion] = useState<{
+    alignment: SubtitleAlignment;
     message: string;
   } | null>(null);
-  const checkedDriftKeysRef = useRef<Set<string>>(new Set());
-  const manualOffsetTouchedRef = useRef(false);
+  const [pendingTrackSwitchConfirm, setPendingTrackSwitchConfirm] = useState<SubtitleTrackOption | null>(
+    null
+  );
+  const pendingTrackRebaseRef = useRef<{ alignment: SubtitleAlignment; mediaTime: number } | null>(
+    null
+  );
+  const prevSubMetaRef = useRef<{
+    mediaKey: string;
+    subHash: string;
+    sourceKey: string;
+    alignment: SubtitleAlignment;
+  } | null>(null);
+  const lastDriftCheckAtRef = useRef<number>(0);
+  const driftCheckInFlightRef = useRef<boolean>(false);
 
   const [embedPlaybackTime, setEmbedPlaybackTime] = useState(initialTime || 0);
   const embedPlaybackTimeRef = useRef(embedPlaybackTime);
@@ -494,6 +588,8 @@ export function NyxoPlayer({
 
   const effectiveUrl = sourceUrl;
   const effectiveSourceType = sourceType;
+  const sourceKey = computeSourceKey(effectiveUrl);
+  const prevSourceKeyCarryRef = useRef(sourceKey);
   const effectiveSubUrl =
     selectedRemoteSubUrl ||
     subtitleUrl ||
@@ -501,62 +597,197 @@ export function NyxoPlayer({
     availableSubtitles[0]?.vttUrl ||
     '';
 
-  const offsetStorageKey = effectiveSubUrl
-    ? `nyxo_sub_offset::${episodeSessionKey}::${effectiveSubUrl}`
-    : '';
-
-  const applySubtitleOffset = useCallback(
-    (nextVal: number, osdLabel?: string) => {
-      const clamped = Math.max(-120, Math.min(120, Math.round(nextVal * 10) / 10));
-      const clean = Math.abs(clamped) < 0.05 ? 0 : clamped;
-      manualOffsetTouchedRef.current = true;
-      setSubtitleOffsetSec(clean);
-      setDetectedDriftPrompt(null);
-      if (offsetStorageKey) {
-        try {
-          if (clean === 0) {
-            window.localStorage.removeItem(offsetStorageKey);
-          } else {
-            window.localStorage.setItem(offsetStorageKey, String(clean));
-          }
-        } catch {
-          // ignore storage quota errors
-        }
+  const persistAlignment = useCallback(
+    (
+      next: SubtitleAlignment,
+      targetMediaKey = effectiveMediaKey,
+      targetSubHash = subHash,
+      targetSourceKey = sourceKey
+    ) => {
+      alignmentRef.current = next;
+      setAlignment(next);
+      if (!targetMediaKey || !targetSubHash || targetSubHash === 'empty') return;
+      saveAlignmentToLocalStorage(targetMediaKey, targetSubHash, targetSourceKey, next);
+      if (userId && isNonTrivialAlignment(next)) {
+        void saveSubtitleAlignmentFirestore(
+          userId,
+          targetMediaKey,
+          targetSubHash,
+          targetSourceKey,
+          next
+        ).catch(() => {});
       }
-      if (osdLabel) showOsd(osdLabel);
     },
-    [offsetStorageKey, showOsd]
+    [effectiveMediaKey, subHash, sourceKey, userId]
   );
 
-  const handleAutoResyncClick = useCallback(async () => {
-    if (!onResyncSubtitles || isResyncingSubtitles) return;
-    setSubPromptAnswered(true);
-    setSubEnabled(true);
-    const curTime =
+  const applyOffsetOnly = useCallback(
+    (nextOffsetSec: number, osdLabel?: string) => {
+      const next = editAlignmentOffsetOnly(alignmentRef.current, nextOffsetSec);
+      setAlignmentErrorMsg('');
+      setPendingServerSuggestion(null);
+      setCalibrationMessage('');
+      persistAlignment(next);
+      if (osdLabel) showOsd(osdLabel);
+    },
+    [persistAlignment, showOsd]
+  );
+
+  const handleMarkCalibrationPoint = useCallback(() => {
+    if (cues.length === 0) return;
+    const mediaTime =
       effectiveSourceType === 'video' ? videoRef.current?.currentTime ?? 0 : embedPlaybackTime;
-    const result = await onResyncSubtitles({
-      currentTimeSec: Math.floor(curTime),
-      currentOffsetSec: subtitleOffsetSec,
+    const mappedTime = mapMediaToCueTime(mediaTime, alignmentRef.current);
+    const activeCue = findActiveOrNearestCueForCalibration(cues, mappedTime);
+    if (!activeCue) {
+      const msg = t(
+        lang,
+        'لا يوجد سطر ترجمة ظاهر حالياً — اضغط عند ظهور الجملة',
+        'No subtitle cue on screen right now — press when a line appears'
+      );
+      setCalibrationMessage(msg);
+      showOsd(msg);
+      return;
+    }
+
+    const res = recordCalibrationPoint(alignmentRef.current, {
+      cue: activeCue.start,
+      media: mediaTime,
     });
-    if (result && typeof result.recommendedOffsetSec === 'number') {
-      applySubtitleOffset(result.recommendedOffsetSec);
-    } else if (result && !result.sameRawTrack && result.action === 'switched_track') {
-      applySubtitleOffset(0);
+    if (res.status === 'first_anchor') {
+      persistAlignment(res.alignment);
+      const msg = t(
+        lang,
+        'تم تسجيل النقطة الأولى — سجّل النقطة الثانية بعد 10 دقائق على الأقل',
+        '1st point marked — mark the 2nd point at least 10 minutes apart'
+      );
+      setCalibrationMessage(msg);
+      showOsd(msg);
+      return;
     }
-    if (result && typeof result.message === 'string' && result.message) {
-      showOsd(translateResyncMessage(result.message, lang));
-    } else {
-      showOsd(t(lang, 'تم فحص وضبط مزامنة الترجمة تلقائياً', 'Subtitle timing checked and synced automatically'));
+    if (res.status === 'need_ten_minutes') {
+      const remMins = Math.ceil(res.remainingSec / 60);
+      const msg = t(
+        lang,
+        `يلزم 10 دقائق على الأقل بين النقطتين (متبقي ${remMins} د)`,
+        `Need at least 10 min between points (${remMins} min remaining)`
+      );
+      setCalibrationMessage(msg);
+      showOsd(msg);
+      return;
     }
-  }, [
-    onResyncSubtitles,
-    isResyncingSubtitles,
-    effectiveSourceType,
-    embedPlaybackTime,
-    subtitleOffsetSec,
-    applySubtitleOffset,
-    showOsd,
-  ]);
+
+    setAlignmentErrorMsg('');
+    setPendingServerSuggestion(null);
+    persistAlignment(res.alignment);
+    const summary = formatCalibrationSummary(res.alignment, lang);
+    setCalibrationMessage(summary);
+    showOsd(summary);
+  }, [cues, effectiveSourceType, embedPlaybackTime, lang, persistAlignment, showOsd]);
+
+  const handleClearCalibration = useCallback(() => {
+    const clean = createDefaultAlignment();
+    setAlignmentErrorMsg('');
+    setPendingServerSuggestion(null);
+    setCalibrationMessage('');
+    persistAlignment(clean);
+    showOsd(t(lang, 'تم مسح المعايرة', 'Calibration cleared'));
+  }, [lang, persistAlignment, showOsd]);
+
+  const handleSelectConfirmedAlternativeTrack = useCallback(
+    (track: SubtitleTrackOption) => {
+      const curMediaT =
+        effectiveSourceType === 'video' ? videoRef.current?.currentTime ?? 0 : embedPlaybackTime;
+      pendingTrackRebaseRef.current = {
+        alignment: alignmentRef.current,
+        mediaTime: curMediaT,
+      };
+      setPendingTrackSwitchConfirm(null);
+      setPendingServerSuggestion(null);
+      setAlignmentErrorMsg('');
+      setSubTrackError('');
+      setSelectedRemoteSubUrl(track.vttUrl);
+      setSubEnabled(true);
+      setSubPromptAnswered(true);
+      if (!track.isNaturalAlt) {
+        onChangeSource(effectiveUrl, effectiveSourceType, track.vttUrl);
+      }
+      showOsd(
+        t(
+          lang,
+          `تم التبديل إلى: ${track.releaseName || track.label}`,
+          `Switched to: ${track.releaseName || track.label}`
+        )
+      );
+    },
+    [effectiveSourceType, embedPlaybackTime, effectiveUrl, lang, onChangeSource, showOsd]
+  );
+
+  const handleAutoResyncClick = useCallback(
+    async (opts?: { allowSwitch?: boolean }) => {
+      if (!onResyncSubtitles || isResyncingSubtitles) return;
+      setSubPromptAnswered(true);
+      setSubEnabled(true);
+      setAlignmentErrorMsg('');
+      const cueIntervals = cues.map((c) => ({ start: c.start, end: c.end }));
+      const result = await onResyncSubtitles({
+        cueIntervals,
+        allowSwitch: Boolean(opts?.allowSwitch),
+        hasManualAlignment: alignmentRef.current.source === 'manual',
+      });
+
+      if (result?.proposedAlternative && alignmentRef.current.source !== 'manual') {
+        setPendingTrackSwitchConfirm(result.proposedAlternative);
+        return;
+      }
+
+      if (!result || !result.ok || !Array.isArray(result.anchors) || result.anchors.length === 0) {
+        const msg =
+          result?.message ||
+          t(
+            lang,
+            'تعذر الوصول إلى صوت البث من المصدر الحالي، تم الإبقاء على التوقيت كما هو.',
+            'Could not reach stream audio from the current source; timing left unchanged.'
+          );
+        setAlignmentErrorMsg(msg);
+        showOsd(msg);
+        return;
+      }
+
+      const candidate: SubtitleAlignment = {
+        offsetSec: result.offsetSec ?? 0,
+        scale: result.scale ?? 1,
+        anchors: result.anchors,
+        source: 'auto',
+        confidence: result.confidence ?? 0,
+        residualSec: result.residualSec,
+      };
+
+      if (shouldAutoApplyServerAlignment(candidate, alignmentRef.current)) {
+        setPendingServerSuggestion(null);
+        setAlignmentErrorMsg('');
+        setCalibrationMessage('');
+        persistAlignment(candidate);
+        showOsd(
+          result.message ||
+            t(lang, 'تمت محاذاة الترجمة مع الصوت.', 'Subtitles aligned with audio.')
+        );
+      } else {
+        setPendingServerSuggestion({
+          alignment: candidate,
+          message:
+            result.message ||
+            t(
+              lang,
+              'تم إيجاد اقتراح للمحاذاة — يمكنك تطبيقه أو ضبط المعايرة يدوياً.',
+              'Alignment suggestion ready — apply it or adjust calibration manually.'
+            ),
+        });
+        showOsd(result.message);
+      }
+    },
+    [onResyncSubtitles, isResyncingSubtitles, cues, lang, persistAlignment, showOsd]
+  );
 
   const isFullscreenActive = isNativeFullscreen || isViewportFullscreen;
 
@@ -686,33 +917,66 @@ export function NyxoPlayer({
       setSubEnabled(false);
     }
     setAutoNextCountdown(null);
-    setDetectedDriftPrompt(null);
-    manualOffsetTouchedRef.current = false;
+    setPendingServerSuggestion(null);
+    setPendingTrackSwitchConfirm(null);
+    setAlignmentErrorMsg('');
+    setCalibrationMessage('');
+    pendingTrackRebaseRef.current = null;
+    prevSubMetaRef.current = null;
+    lastDriftCheckAtRef.current = 0;
+    driftCheckInFlightRef.current = false;
+    const resetAlign = createDefaultAlignment();
+    alignmentRef.current = resetAlign;
+    setAlignment(resetAlign);
+    setSubHash('empty');
     shouldResumeAfterReauthRef.current = false;
     preservedReauthTimeRef.current = null;
   }, [episodeSessionKey, isArabicOrigin]);
 
-  // Restore saved subtitle timing offset per episode & track
+  // Carry over alignment when switching stream source quality (e.g. 4K -> 1080p) on the same subtitle track
   useEffect(() => {
-    setDetectedDriftPrompt(null);
-    manualOffsetTouchedRef.current = false;
-    if (!offsetStorageKey) {
-      setSubtitleOffsetSec(0);
+    const prevSrcKey = prevSourceKeyCarryRef.current;
+    if (prevSrcKey === sourceKey) return;
+    prevSourceKeyCarryRef.current = sourceKey;
+    if (!subHash || subHash === 'empty') return;
+
+    const savedForNewSource = loadAlignmentFromLocalStorage(
+      effectiveMediaKey,
+      subHash,
+      sourceKey
+    );
+    if (savedForNewSource) {
+      alignmentRef.current = savedForNewSource;
+      setAlignment(savedForNewSource);
       return;
     }
-    try {
-      const saved = window.localStorage.getItem(offsetStorageKey);
-      const parsed = saved !== null ? parseFloat(saved) : 0;
-      if (Number.isFinite(parsed) && Math.abs(parsed) >= 0.05 && Math.abs(parsed) <= 120) {
-        setSubtitleOffsetSec(Math.round(parsed * 10) / 10);
-        manualOffsetTouchedRef.current = true;
-      } else {
-        setSubtitleOffsetSec(0);
-      }
-    } catch {
-      setSubtitleOffsetSec(0);
+
+    if (isNonTrivialAlignment(alignmentRef.current)) {
+      const carried = carryOverAlignmentForSourceSwitch(alignmentRef.current);
+      persistAlignment(carried, effectiveMediaKey, subHash, sourceKey);
     }
-  }, [offsetStorageKey]);
+  }, [sourceKey, effectiveMediaKey, subHash, persistAlignment]);
+
+  // Async Firestore alignment sync/merge (never overwrites local manual calibration)
+  useEffect(() => {
+    if (!userId || !effectiveMediaKey || !subHash || subHash === 'empty') return;
+    let cancelled = false;
+    void loadSubtitleAlignmentFirestore(userId, effectiveMediaKey, subHash, sourceKey)
+      .then((remote) => {
+        if (cancelled || !remote) return;
+        const current = alignmentRef.current;
+        if (current.source === 'manual') return;
+        if (remote.source === 'manual' || !isNonTrivialAlignment(current)) {
+          alignmentRef.current = remote;
+          setAlignment(remote);
+          saveAlignmentToLocalStorage(effectiveMediaKey, subHash, sourceKey, remote);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [userId, effectiveMediaKey, subHash, sourceKey]);
 
   // Reset stream-level playback state whenever sourceUrl changes, while preserving re-auth resume position
   useEffect(() => {
@@ -725,7 +989,7 @@ export function NyxoPlayer({
       setEmbedAutoClockActive(false);
       setIsPlaying(false);
       setAutoNextCountdown(null);
-      setDetectedDriftPrompt(null);
+      setPendingServerSuggestion(null);
       hasNativePostMessageTimeRef.current = false;
 
       if (sessionStatus === 'active' && Boolean(sourceUrl) && !isSearchingSources) {
@@ -752,7 +1016,7 @@ export function NyxoPlayer({
     setEmbedAutoClockActive(false);
     setIsPlaying(false);
     setAutoNextCountdown(null);
-    setDetectedDriftPrompt(null);
+    setPendingServerSuggestion(null);
     hasNativePostMessageTimeRef.current = false;
   }, [sourceUrl, effectiveSourceType, initialTime, isSearchingSources, sessionStatus]);
 
@@ -802,47 +1066,73 @@ export function NyxoPlayer({
     }
   }, [playbackRate, effectiveSourceType, effectiveUrl]);
 
-  // One-shot silent background audio/subtitle drift detection on video playback start
+  // Rate-limited (>= 60s) silent background audio/subtitle drift re-check
   useEffect(() => {
     if (
       effectiveSourceType !== 'video' ||
       !effectiveUrl ||
       isArabicOrigin ||
       !subEnabled ||
-      cues.length === 0 ||
+      cues.length < 8 ||
       !effectiveSubUrl ||
       !isPlaying ||
       !onResyncSubtitles ||
-      manualOffsetTouchedRef.current ||
-      Math.abs(subtitleOffsetSec) >= 0.05
+      alignment.source === 'manual'
     ) {
       return;
     }
-    const checkKey = `${episodeSessionKey}::${effectiveUrl}::${effectiveSubUrl}`;
-    if (checkedDriftKeysRef.current.has(checkKey)) return;
 
     let cancelled = false;
+    const elapsedSinceLast =
+      lastDriftCheckAtRef.current === 0 ? DRIFT_RECHECK_INTERVAL_MS : Date.now() - lastDriftCheckAtRef.current;
+    const delayMs =
+      elapsedSinceLast >= DRIFT_RECHECK_INTERVAL_MS
+        ? 2500
+        : Math.max(2500, DRIFT_RECHECK_INTERVAL_MS - elapsedSinceLast);
+
     const timer = window.setTimeout(async () => {
-      if (cancelled || manualOffsetTouchedRef.current) return;
-      checkedDriftKeysRef.current.add(checkKey);
-      const curTime = Math.floor(videoRef.current?.currentTime ?? 0);
-      const result = await onResyncSubtitles({
-        currentTimeSec: curTime,
-        currentOffsetSec: 0,
-        silent: true,
-      });
-      if (cancelled || manualOffsetTouchedRef.current || !result) return;
       if (
-        typeof result.recommendedOffsetSec === 'number' &&
-        (result.confidence ?? 0) >= 0.52 &&
-        Math.abs(result.recommendedOffsetSec) >= 0.7
+        cancelled ||
+        alignmentRef.current.source === 'manual' ||
+        driftCheckInFlightRef.current
       ) {
-        setDetectedDriftPrompt({
-          recommendedOffsetSec: result.recommendedOffsetSec,
-          message: result.message || '',
-        });
+        return;
       }
-    }, 1200);
+      driftCheckInFlightRef.current = true;
+      lastDriftCheckAtRef.current = Date.now();
+      try {
+        const result = await onResyncSubtitles({
+          cueIntervals: cues.map((c) => ({ start: c.start, end: c.end })),
+          allowSwitch: false,
+          hasManualAlignment: false,
+          silent: true,
+        });
+        const latestAlignment = alignmentRef.current;
+        if (cancelled || !result?.ok || !result.anchors) {
+          return;
+        }
+        const candidate: SubtitleAlignment = {
+          offsetSec: result.offsetSec ?? 0,
+          scale: result.scale ?? 1,
+          anchors: result.anchors,
+          source: 'auto',
+          confidence: result.confidence ?? 0,
+          residualSec: result.residualSec,
+        };
+        if (!shouldAutoApplyServerAlignment(candidate, latestAlignment)) {
+          return;
+        }
+        const curT = videoRef.current?.currentTime ?? 0;
+        const delta = Math.abs(
+          mapMediaToCueTime(curT, candidate) - mapMediaToCueTime(curT, alignmentRef.current)
+        );
+        if (delta > SILENT_DRIFT_MIN_DELTA_SEC) {
+          persistAlignment(candidate);
+        }
+      } finally {
+        driftCheckInFlightRef.current = false;
+      }
+    }, delayMs);
 
     return () => {
       cancelled = true;
@@ -853,12 +1143,12 @@ export function NyxoPlayer({
     effectiveUrl,
     isArabicOrigin,
     subEnabled,
-    cues.length,
+    cues,
     effectiveSubUrl,
     isPlaying,
     onResyncSubtitles,
-    subtitleOffsetSec,
-    episodeSessionKey,
+    alignment.source,
+    persistAlignment,
   ]);
 
   // Auto-next episode countdown timer
@@ -1027,15 +1317,15 @@ export function NyxoPlayer({
 
       if (code === 'BracketRight' && cues.length > 0) {
         e.preventDefault();
-        const nextVal = Math.round((subtitleOffsetSec + 0.2) * 10) / 10;
-        applySubtitleOffset(nextVal, `${t(lang, 'توقيت الترجمة:', 'Subtitle sync:')} ${formatOffsetLabel(nextVal, lang)}`);
+        const nextVal = Math.round((alignmentRef.current.offsetSec + 0.2) * 10) / 10;
+        applyOffsetOnly(nextVal, `${t(lang, 'توقيت الترجمة:', 'Subtitle sync:')} ${formatOffsetLabel(nextVal, lang)}`);
         return;
       }
 
       if (code === 'BracketLeft' && cues.length > 0) {
         e.preventDefault();
-        const nextVal = Math.round((subtitleOffsetSec - 0.2) * 10) / 10;
-        applySubtitleOffset(nextVal, `${t(lang, 'توقيت الترجمة:', 'Subtitle sync:')} ${formatOffsetLabel(nextVal, lang)}`);
+        const nextVal = Math.round((alignmentRef.current.offsetSec - 0.2) * 10) / 10;
+        applyOffsetOnly(nextVal, `${t(lang, 'توقيت الترجمة:', 'Subtitle sync:')} ${formatOffsetLabel(nextVal, lang)}`);
         return;
       }
 
@@ -1140,8 +1430,7 @@ export function NyxoPlayer({
     onPrevEpisode,
     showOsd,
     cues.length,
-    subtitleOffsetSec,
-    applySubtitleOffset,
+    applyOffsetOnly,
     sessionStatus,
   ]);
 
@@ -1336,6 +1625,53 @@ export function NyxoPlayer({
           lastWorkingSubUrlRef.current = effectiveSubUrl;
           failedSubUrlsRef.current.delete(effectiveSubUrl);
           setSubTrackError('');
+          setPendingServerSuggestion(null);
+          setAlignmentErrorMsg('');
+          setCalibrationMessage('');
+
+          const nextSubHash = computeSubHash(parsed);
+          const curSourceKey = computeSourceKey(effectiveUrl);
+          const savedLocal = loadAlignmentFromLocalStorage(
+            effectiveMediaKey,
+            nextSubHash,
+            curSourceKey
+          );
+          let nextAlignment: SubtitleAlignment;
+          let shouldSaveCarried = false;
+          if (savedLocal) {
+            nextAlignment = savedLocal;
+          } else if (pendingTrackRebaseRef.current) {
+            nextAlignment = rebaseAlignmentForTrackSwitch(
+              pendingTrackRebaseRef.current.alignment,
+              pendingTrackRebaseRef.current.mediaTime
+            );
+            shouldSaveCarried = isNonTrivialAlignment(nextAlignment);
+          } else if (
+            prevSubMetaRef.current &&
+            prevSubMetaRef.current.mediaKey === effectiveMediaKey &&
+            prevSubMetaRef.current.subHash === nextSubHash &&
+            prevSubMetaRef.current.sourceKey !== curSourceKey &&
+            isNonTrivialAlignment(prevSubMetaRef.current.alignment)
+          ) {
+            nextAlignment = carryOverAlignmentForSourceSwitch(prevSubMetaRef.current.alignment);
+            shouldSaveCarried = isNonTrivialAlignment(nextAlignment);
+          } else {
+            nextAlignment = createDefaultAlignment();
+          }
+
+          pendingTrackRebaseRef.current = null;
+          prevSubMetaRef.current = {
+            mediaKey: effectiveMediaKey,
+            subHash: nextSubHash,
+            sourceKey: curSourceKey,
+            alignment: nextAlignment,
+          };
+          alignmentRef.current = nextAlignment;
+          setAlignment(nextAlignment);
+          setSubHash(nextSubHash);
+          if (shouldSaveCarried) {
+            saveAlignmentToLocalStorage(effectiveMediaKey, nextSubHash, curSourceKey, nextAlignment);
+          }
           setCues(parsed);
         } else {
           failedSubUrlsRef.current.add(effectiveSubUrl);
@@ -1355,6 +1691,7 @@ export function NyxoPlayer({
               'Could not read the selected subtitle file. Please choose another subtitle source.'
             );
             setCues([]);
+            setSubHash('empty');
             setSubTrackError(msg);
             showOsd(msg);
           }
@@ -1393,6 +1730,7 @@ export function NyxoPlayer({
               );
           setSubTrackError(msg);
           setCues([]);
+          setSubHash('empty');
           showOsd(msg);
         }
       })
@@ -1405,7 +1743,7 @@ export function NyxoPlayer({
       window.clearTimeout(timeoutId);
       controller.abort();
     };
-  }, [effectiveSubUrl, showOsd, lang, subReloadNonce]);
+  }, [effectiveSubUrl, effectiveMediaKey, effectiveUrl, showOsd, lang, subReloadNonce]);
 
   // Direct / HLS <video> setup — strictly tied ONLY to [effectiveUrl, effectiveSourceType, playbackReloadNonce] so pause/play/fullscreen/HUD never destroy the buffer
   useEffect(() => {
@@ -1762,16 +2100,20 @@ export function NyxoPlayer({
       setShowSubMenu(true);
       return;
     }
+    const curMediaT =
+      effectiveSourceType === 'video' ? videoRef.current?.currentTime ?? 0 : embedPlaybackTime;
+    pendingTrackRebaseRef.current = {
+      alignment: alignmentRef.current,
+      mediaTime: curMediaT,
+    };
     setSubTrackError('');
     setSelectedRemoteSubUrl(nextAlternateSubtitle.vttUrl);
     setSubEnabled(true);
     setSubPromptAnswered(true);
-    manualOffsetTouchedRef.current = false;
-    setSubtitleOffsetSec(0);
     if (!nextAlternateSubtitle.isNaturalAlt) {
       onChangeSource(effectiveUrl, effectiveSourceType, nextAlternateSubtitle.vttUrl);
     }
-  }, [nextAlternateSubtitle, onChangeSource, effectiveUrl, effectiveSourceType]);
+  }, [nextAlternateSubtitle, onChangeSource, effectiveUrl, effectiveSourceType, embedPlaybackTime]);
 
   return (
     <div className="w-full rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border)] bg-black shadow-[0_24px_80px_rgba(0,0,0,0.85)]">
@@ -1853,16 +2195,16 @@ export function NyxoPlayer({
                       <button
                         type="button"
                         disabled={isResyncingSubtitles}
-                        onClick={handleAutoResyncClick}
+                        onClick={() => void handleAutoResyncClick()}
                         className="inline-flex min-h-[40px] items-center gap-1 rounded-lg border border-zinc-700 bg-black/80 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-sm transition hover:border-white disabled:opacity-50"
-                        title={t(lang, 'ضبط مزامنة الترجمة تلقائياً', 'Auto-sync subtitle timing')}
+                        title={t(lang, 'محاذاة الترجمة مع الصوت', 'Align subtitles with stream audio')}
                       >
                         {isResyncingSubtitles ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         ) : (
                           <Wand2 className="h-3.5 w-3.5" />
                         )}
-                        <span>{t(lang, 'ضبط المزامنة', 'Auto Sync')}</span>
+                        <span>{t(lang, 'محاذاة مع الصوت', 'Align with audio')}</span>
                       </button>
                     )}
                   </>
@@ -2187,32 +2529,40 @@ export function NyxoPlayer({
             </div>
           )}
 
-          {/* Silent Background Auto-Detected Drift Suggestion Banner */}
-          {detectedDriftPrompt && !isResyncingSubtitles && subPromptAnswered && sessionStatus !== 'expired' && (
+          {/* Server Alignment Suggestion Banner (shown ONLY when guardrails prevent silent auto-apply) */}
+          {pendingServerSuggestion && !isResyncingSubtitles && subPromptAnswered && sessionStatus !== 'expired' && (
             <div className="absolute top-3 inset-x-3 z-40 flex flex-wrap items-center gap-2 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)]/95 px-3 py-2 text-xs text-[color:var(--nyxo-text)] shadow-xl backdrop-blur-sm sm:top-4 sm:inset-x-auto sm:start-4">
               <Wand2 className="h-3.5 w-3.5 shrink-0 text-[color:var(--nyxo-accent)]" />
               <span className="text-[color:var(--nyxo-text-muted)]">
-                {t(lang, 'تم اكتشاف فرق توقيت', 'Timing drift detected')} (
-                <span className="font-mono-tabular font-bold text-[color:var(--nyxo-text)]" dir="ltr">
-                  {formatOffsetLabel(detectedDriftPrompt.recommendedOffsetSec, lang)}
-                </span>
-                )
+                {pendingServerSuggestion.message}
               </span>
               <button
                 type="button"
-                onClick={() =>
-                  applySubtitleOffset(
-                    detectedDriftPrompt.recommendedOffsetSec,
-                    `${t(lang, 'تمت المزامنة:', 'Synced:')} ${formatOffsetLabel(detectedDriftPrompt.recommendedOffsetSec, lang)}`
-                  )
-                }
+                onClick={() => {
+                  persistAlignment({
+                    ...pendingServerSuggestion.alignment,
+                    source: 'manual',
+                  });
+                  setPendingServerSuggestion(null);
+                  setAlignmentErrorMsg('');
+                  showOsd(t(lang, 'تم تطبيق المحاذاة المقترحة', 'Applied suggested alignment'));
+                }}
                 className="min-h-[32px] rounded-lg bg-[color:var(--nyxo-accent)] px-2.5 py-1 text-[11px] font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)]"
               >
-                {t(lang, 'تطبيق التوقيت', 'Apply timing')}
+                {t(lang, 'تطبيق المحاذاة', 'Apply alignment')}
               </button>
+              {alignment.source !== 'manual' && (
+                <button
+                  type="button"
+                  onClick={() => void handleAutoResyncClick({ allowSwitch: true })}
+                  className="min-h-[32px] rounded-lg border border-zinc-700 bg-black px-2.5 py-1 text-[11px] font-semibold text-white transition hover:border-white"
+                >
+                  {t(lang, 'نسخة ترجمة بديلة', 'Try another release')}
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => setDetectedDriftPrompt(null)}
+                onClick={() => setPendingServerSuggestion(null)}
                 className="flex h-8 w-8 items-center justify-center rounded text-[color:var(--nyxo-text-muted)] transition hover:text-[color:var(--nyxo-text)] sm:h-auto sm:w-auto sm:p-1"
                 aria-label={t(lang, 'تجاهل', 'Dismiss')}
               >
@@ -2310,7 +2660,7 @@ export function NyxoPlayer({
               subSizeClass={subSizeClass}
               frameBounds={frameBounds}
               embedTime={embedPlaybackTime}
-              offsetSec={subtitleOffsetSec}
+              alignment={alignment}
               lang={lang}
             />
           )}
@@ -2467,9 +2817,9 @@ export function NyxoPlayer({
                     ({availableSubtitles.length})
                   </span>
                 )}
-                {Math.abs(subtitleOffsetSec) >= 0.05 && (
+                {isNonTrivialAlignment(alignment) && (
                   <span className="font-mono-tabular text-[10px] text-[color:var(--nyxo-accent)]" dir="ltr">
-                    {formatOffsetLabel(subtitleOffsetSec, lang)}
+                    {formatOffsetLabel(alignment.offsetSec, lang)}
                   </span>
                 )}
               </button>
@@ -2482,7 +2832,29 @@ export function NyxoPlayer({
                         {t(lang, 'الترجمات المتاحة والمزامنة', 'Subtitles & Sync')}
                       </span>
                       <span className="block text-[10px] text-zinc-400">
-                        {t(lang, 'اختر من أشهر الترجمات أو اضبط التوقيت', 'Choose top tracks or fine-tune offset')}
+                        {alignmentErrorMsg
+                          ? alignmentErrorMsg
+                          : typeof alignment.residualSec === 'number'
+                          ? alignment.residualSec <= 0.4
+                            ? t(
+                                lang,
+                                `متزامن · انحراف ±${alignment.residualSec.toFixed(1)} ث`,
+                                `Synced · drift ±${alignment.residualSec.toFixed(1)}s`
+                              )
+                            : t(
+                                lang,
+                                'غير متزامن · اضبط المعايرة',
+                                'Out of sync · adjust calibration'
+                              )
+                          : alignment.source === 'manual' && alignment.anchors.length === 1
+                          ? t(
+                              lang,
+                              'نقطة واحدة مسجّلة · اضبط الثانية بعد 10 د',
+                              '1 point marked · mark 2nd after 10 min'
+                            )
+                          : isNonTrivialAlignment(alignment)
+                          ? t(lang, 'مضبوط يدوياً', 'Manually calibrated')
+                          : t(lang, 'اختر من أشهر الترجمات أو اضبط التوقيت', 'Choose top tracks or fine-tune offset')}
                       </span>
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5">
@@ -2619,12 +2991,18 @@ export function NyxoPlayer({
                               type="button"
                               disabled={subLoading && isSelected}
                               onClick={() => {
+                                const curMediaT =
+                                  effectiveSourceType === 'video'
+                                    ? videoRef.current?.currentTime ?? 0
+                                    : embedPlaybackTime;
+                                pendingTrackRebaseRef.current = {
+                                  alignment: alignmentRef.current,
+                                  mediaTime: curMediaT,
+                                };
                                 setSubTrackError('');
                                 setSelectedRemoteSubUrl(sub.vttUrl);
                                 setSubEnabled(true);
                                 setSubPromptAnswered(true);
-                                manualOffsetTouchedRef.current = false;
-                                setSubtitleOffsetSec(0);
                                 if (!sub.isNaturalAlt) {
                                   onChangeSource(effectiveUrl, effectiveSourceType, sub.vttUrl);
                                 }
@@ -2680,7 +3058,7 @@ export function NyxoPlayer({
 
                   {cues.length > 0 && (
                     <>
-                      {/* Precise Manual Subtitle Timing (Offset) */}
+                      {/* Precise Manual Subtitle Timing (Offset) + Two-Point Calibration */}
                       <div className="space-y-2 border-t border-zinc-800 pt-2.5">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-[11px] font-semibold text-zinc-300">
@@ -2690,7 +3068,7 @@ export function NyxoPlayer({
                             dir="ltr"
                             className="rounded-md border border-zinc-800 bg-black px-2 py-0.5 font-mono-tabular text-[11px] font-bold text-white"
                           >
-                            {formatOffsetLabel(subtitleOffsetSec, lang)}
+                            {formatOffsetLabel(alignment.offsetSec, lang)}
                           </span>
                         </div>
                         <div className="grid grid-cols-7 gap-1" dir="ltr">
@@ -2698,9 +3076,7 @@ export function NyxoPlayer({
                             <button
                               key={delta}
                               type="button"
-                              onClick={() =>
-                                applySubtitleOffset(subtitleOffsetSec + delta)
-                              }
+                              onClick={() => applyOffsetOnly(alignment.offsetSec + delta)}
                               className="min-h-[36px] rounded-md border border-zinc-800 bg-black py-1 font-mono-tabular text-[10px] font-semibold text-zinc-300 transition hover:border-white hover:text-white sm:min-h-0"
                             >
                               {delta}s
@@ -2708,9 +3084,14 @@ export function NyxoPlayer({
                           ))}
                           <button
                             type="button"
-                            onClick={() => applySubtitleOffset(0, t(lang, 'تم تصفير توقيت الترجمة', 'Subtitle offset reset'))}
+                            onClick={() =>
+                              applyOffsetOnly(
+                                0,
+                                t(lang, 'تم تصفير الإزاحة', 'Subtitle offset reset')
+                              )
+                            }
                             className="inline-flex min-h-[36px] items-center justify-center rounded-md border border-zinc-700 bg-zinc-900 py-1 text-[10px] font-bold text-white transition hover:border-white sm:min-h-0"
-                            title={t(lang, 'تصفير التوقيت', 'Reset timing')}
+                            title={t(lang, 'تصفير الإزاحة', 'Reset offset')}
                           >
                             <RotateCcw className="h-3 w-3" />
                           </button>
@@ -2718,9 +3099,7 @@ export function NyxoPlayer({
                             <button
                               key={delta}
                               type="button"
-                              onClick={() =>
-                                applySubtitleOffset(subtitleOffsetSec + delta)
-                              }
+                              onClick={() => applyOffsetOnly(alignment.offsetSec + delta)}
                               className="min-h-[36px] rounded-md border border-zinc-800 bg-black py-1 font-mono-tabular text-[10px] font-semibold text-zinc-300 transition hover:border-white hover:text-white sm:min-h-0"
                             >
                               +{delta}s
@@ -2731,6 +3110,43 @@ export function NyxoPlayer({
                           {t(lang, 'استخدم', 'Use')} <span className="font-mono-tabular text-zinc-300">[</span> {t(lang, 'و', '&')}{' '}
                           <span className="font-mono-tabular text-zinc-300">]</span> {t(lang, 'لتعديل التوقيت السريع أثناء المشاهدة', 'to nudge subtitle timing during playback')}
                         </p>
+
+                        {/* Two-Point Calibration (captures scale/framerate drift) */}
+                        <div className="space-y-1.5 rounded-lg border border-zinc-800/90 bg-black/60 p-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold text-zinc-200">
+                              {t(lang, 'معايرة نقطتين', 'Two-Point Calibration')}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              {isNonTrivialAlignment(alignment) && (
+                                <button
+                                  type="button"
+                                  onClick={handleClearCalibration}
+                                  className="min-h-[28px] rounded border border-zinc-800 px-2 py-0.5 text-[10px] text-zinc-400 transition hover:border-zinc-600 hover:text-white"
+                                >
+                                  {t(lang, 'مسح', 'Clear')}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={handleMarkCalibrationPoint}
+                                className="min-h-[28px] rounded bg-white px-2.5 py-0.5 text-[10px] font-bold text-black transition hover:bg-zinc-200"
+                              >
+                                {t(lang, 'اضبط هنا', 'Mark point here')}
+                              </button>
+                            </div>
+                          </div>
+                          {(alignment.anchors.length >= 2 || Math.abs(alignment.scale - 1) >= 1e-5) && (
+                            <p className="font-mono-tabular text-[10px] text-zinc-300">
+                              {formatCalibrationSummary(alignment, lang)}
+                            </p>
+                          )}
+                          {calibrationMessage && (
+                            <p className="text-[10px] leading-snug text-zinc-400">
+                              {calibrationMessage}
+                            </p>
+                          )}
+                        </div>
                       </div>
 
                       <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-zinc-800 pt-2.5">
@@ -2759,7 +3175,7 @@ export function NyxoPlayer({
                     <button
                       type="button"
                       disabled={isResyncingSubtitles}
-                      onClick={handleAutoResyncClick}
+                      onClick={() => void handleAutoResyncClick()}
                       className="flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-bg)] px-3 py-2 text-xs font-bold text-[color:var(--nyxo-text)] transition hover:border-[color:var(--nyxo-accent)] disabled:opacity-50 sm:min-h-[38px]"
                     >
                       {isResyncingSubtitles ? (
@@ -2769,8 +3185,8 @@ export function NyxoPlayer({
                       )}
                       <span>
                         {isResyncingSubtitles
-                          ? t(lang, 'جاري تحليل الصوت والمزامنة...', 'Analyzing audio & syncing...')
-                          : t(lang, 'مزامنة تلقائية بالصوت', 'Auto-Sync by Audio')}
+                          ? t(lang, 'جاري محاذاة الصوت...', 'Aligning with stream audio...')
+                          : t(lang, 'محاذاة مع الصوت', 'Align with stream audio')}
                       </span>
                     </button>
                   )}
@@ -2859,6 +3275,41 @@ export function NyxoPlayer({
               >
                 {isAnsweringSubPrompt && <Loader2 className="h-4 w-4 animate-spin" />}
                 <span>{t(lang, 'المشاهدة بدون ترجمة', 'Watch without subtitles')}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Explicit Track-Switch Confirmation Dialog (never swaps subtitle release silently) */}
+      {pendingTrackSwitchConfirm && sessionStatus !== 'expired' && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="sub-switch-confirm-title"
+          className="fixed inset-0 z-[75] flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-md space-y-4 rounded-[var(--nyxo-radius-card)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-surface)] p-5 text-center shadow-2xl">
+            <h3 id="sub-switch-confirm-title" className="text-sm font-bold text-[color:var(--nyxo-text)]">
+              {t(lang, 'هل تريد التبديل إلى ملف ترجمة بديل؟', 'Switch to alternative subtitle release?')}
+            </h3>
+            <p className="break-words text-xs text-[color:var(--nyxo-text-muted)]" dir="auto">
+              {pendingTrackSwitchConfirm.releaseName || pendingTrackSwitchConfirm.label}
+            </p>
+            <div className="flex flex-col gap-2 sm:flex-row sm:justify-center">
+              <button
+                type="button"
+                onClick={() => handleSelectConfirmedAlternativeTrack(pendingTrackSwitchConfirm)}
+                className="inline-flex min-h-[40px] items-center justify-center rounded-[var(--nyxo-radius-control)] bg-[color:var(--nyxo-accent)] px-4 py-2 text-xs font-bold text-[color:var(--nyxo-accent-fg)] transition hover:bg-[color:var(--nyxo-accent-hover)]"
+              >
+                {t(lang, 'تبديل الملف', 'Switch file')}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPendingTrackSwitchConfirm(null)}
+                className="inline-flex min-h-[40px] items-center justify-center rounded-[var(--nyxo-radius-control)] border border-[color:var(--nyxo-border-strong)] bg-[color:var(--nyxo-bg)] px-4 py-2 text-xs font-semibold text-[color:var(--nyxo-text)] transition hover:bg-[color:var(--nyxo-surface-2)]"
+              >
+                {t(lang, 'إبقاء الملف الحالي', 'Keep current file')}
               </button>
             </div>
           </div>
