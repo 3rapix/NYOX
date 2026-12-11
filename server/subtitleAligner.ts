@@ -29,6 +29,20 @@ export interface SpeechInterval {
   end: number;
 }
 
+export interface SpeechEnvelopeWindow {
+  startSec: number;
+  durationSec: number;
+  /** 50 ms resolution binary mask (1 = speech active, 0 = silence/noise) */
+  mask: Uint8Array;
+}
+
+export interface StreamSpeechEnvelope {
+  win1: SpeechEnvelopeWindow;
+  win2: SpeechEnvelopeWindow | null;
+  mediaDurationSec: number;
+  speechDensityPerMin: number;
+}
+
 export interface ServerAlignmentDoneResult {
   status: 'done';
   anchors: AlignmentAnchor[];
@@ -36,10 +50,12 @@ export interface ServerAlignmentDoneResult {
   offsetSec: number;
   confidence: number;
   residualSec: number;
+  score1: number;
   cached: boolean;
   analyzedDurationSec: number;
   cueHash: string;
-  action: 'aligned';
+  action: 'aligned' | 'switched';
+  switchedSubtitle?: boolean;
   message: string;
   subtitle?: SubtitleTrackOption | null;
   subtitles?: SubtitleTrackOption[];
@@ -52,7 +68,8 @@ export interface ServerAlignmentErrorResult {
     | 'audio_unreachable'
     | 'invalid_stream_url'
     | 'insufficient_cues'
-    | 'insufficient_speech';
+    | 'insufficient_speech'
+    | 'no_matching_track';
   message: string;
   subtitle?: SubtitleTrackOption | null;
   subtitles?: SubtitleTrackOption[];
@@ -69,10 +86,26 @@ export type ServerAlignmentResult =
 
 export type ResyncApiResponse = ServerAlignmentResult | ServerAlignmentPendingResult;
 
-interface PersistedCacheEntry {
+interface PersistedAlignCacheEntry {
   key: string;
   expiresAtMs: number;
   result: Omit<ServerAlignmentDoneResult, 'cached'>;
+}
+
+interface SerializedEnvelopeWindow {
+  startSec: number;
+  durationSec: number;
+  frameCount: number;
+  bitmapBase64: string;
+}
+
+interface PersistedEnvelopeCacheEntry {
+  key: string;
+  expiresAtMs: number;
+  mediaDurationSec: number;
+  speechDensityPerMin: number;
+  win1: SerializedEnvelopeWindow;
+  win2: SerializedEnvelopeWindow | null;
 }
 
 interface ResyncJobRecord {
@@ -83,24 +116,50 @@ interface ResyncJobRecord {
   result?: ServerAlignmentResult;
 }
 
+export const FRAME_SEC = 0.05; // 50 ms frame step (20 Hz)
+export const PCM_SAMPLE_RATE = 16000;
+export const SAMPLES_PER_FRAME = 800; // 16000 * 0.05
+export const BYTES_PER_FRAME = SAMPLES_PER_FRAME * 2; // s16le mono
+export const MAX_LAG_SEC = 120;
+export const MAX_LAG_FRAMES = Math.round(MAX_LAG_SEC / FRAME_SEC); // 2400
+export const WINDOW1_MAX_SEC = 600; // 10 minutes
+export const WINDOW2_MIN_MEDIA_DURATION_SEC = 900; // >= 15 min so Window 2 (70-80%, >=5m) is distinct from Window 1
+export const WINDOW2_MIN_DURATION_SEC = 300; // at least 5 minutes
+export const WINDOW2_MAX_DURATION_SEC = 600;
+export const ALIGN_SCORE_THRESHOLD = 0.35;
+export const ALIGN_RESIDUAL_THRESHOLD_SEC = 0.4;
+
 const ALIGN_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const ALIGN_CACHE_MAX_ENTRIES = 500;
+const ENVELOPE_CACHE_MAX_ENTRIES = 250;
 const SYNC_RACE_TIMEOUT_MS = 5000;
-const MAX_ANALYZE_DURATION_SEC = 1200; // 20 minutes
-const DEFAULT_CACHE_FILE = path.join(os.tmpdir(), 'nyxo-subtitle-align-cache-v1.json');
+const DEFAULT_CACHE_FILE = path.join(os.tmpdir(), 'nyxo-subtitle-align-cache-v2.json');
+const DEFAULT_ENVELOPE_CACHE_FILE = path.join(os.tmpdir(), 'nyxo-subtitle-stream-env-v1.json');
 
-const alignMemoryCache = new Map<string, PersistedCacheEntry>();
+const alignMemoryCache = new Map<string, PersistedAlignCacheEntry>();
+const envelopeMemoryCache = new Map<string, PersistedEnvelopeCacheEntry>();
 const inFlightAlignments = new Map<string, Promise<ServerAlignmentResult>>();
+const inFlightEnvelopes = new Map<string, Promise<StreamSpeechEnvelope | null>>();
 const activeJobs = new Map<string, ResyncJobRecord>();
-let cacheLoadedFromDisk = false;
+const loadedAlignCacheFiles = new Set<string>();
+const loadedEnvCacheFiles = new Set<string>();
 
-function ensureCacheLoaded(cacheFile = DEFAULT_CACHE_FILE): void {
-  if (cacheLoadedFromDisk) return;
-  cacheLoadedFromDisk = true;
+function resolveEnvelopeCacheFile(alignCacheFile: string): string {
+  if (alignCacheFile === DEFAULT_CACHE_FILE) {
+    return DEFAULT_ENVELOPE_CACHE_FILE;
+  }
+  const dir = path.dirname(alignCacheFile);
+  const base = path.basename(alignCacheFile, path.extname(alignCacheFile));
+  return path.join(dir, `${base}.env.json`);
+}
+
+function ensureAlignCacheLoaded(cacheFile = DEFAULT_CACHE_FILE): void {
+  if (loadedAlignCacheFiles.has(cacheFile)) return;
+  loadedAlignCacheFiles.add(cacheFile);
   try {
     if (!fs.existsSync(cacheFile)) return;
     const raw = fs.readFileSync(cacheFile, 'utf8');
-    const parsed = JSON.parse(raw) as PersistedCacheEntry[];
+    const parsed = JSON.parse(raw) as PersistedAlignCacheEntry[];
     if (!Array.isArray(parsed)) return;
     const now = Date.now();
     for (const entry of parsed) {
@@ -119,10 +178,10 @@ function ensureCacheLoaded(cacheFile = DEFAULT_CACHE_FILE): void {
   }
 }
 
-function flushCacheToDisk(cacheFile = DEFAULT_CACHE_FILE): void {
+function flushAlignCacheToDisk(cacheFile = DEFAULT_CACHE_FILE): void {
   try {
     const now = Date.now();
-    const valid: PersistedCacheEntry[] = [];
+    const valid: PersistedAlignCacheEntry[] = [];
     for (const [k, entry] of alignMemoryCache.entries()) {
       if (entry.expiresAtMs <= now) {
         alignMemoryCache.delete(k);
@@ -137,25 +196,140 @@ function flushCacheToDisk(cacheFile = DEFAULT_CACHE_FILE): void {
   }
 }
 
+function packMaskToBase64(mask: Uint8Array): string {
+  const bytes = new Uint8Array(Math.ceil(mask.length / 8));
+  for (let i = 0; i < mask.length; i++) {
+    if (mask[i]) {
+      bytes[i >>> 3] |= 1 << (i & 7);
+    }
+  }
+  return Buffer.from(bytes).toString('base64');
+}
+
+function unpackMaskFromBase64(b64: string, frameCount: number): Uint8Array {
+  const bytes = Buffer.from(b64, 'base64');
+  const mask = new Uint8Array(frameCount);
+  for (let i = 0; i < frameCount; i++) {
+    const byteIdx = i >>> 3;
+    if (byteIdx < bytes.length && (bytes[byteIdx] & (1 << (i & 7))) !== 0) {
+      mask[i] = 1;
+    }
+  }
+  return mask;
+}
+
+function serializeEnvelope(
+  key: string,
+  env: StreamSpeechEnvelope
+): PersistedEnvelopeCacheEntry {
+  return {
+    key,
+    expiresAtMs: Date.now() + ALIGN_CACHE_TTL_MS,
+    mediaDurationSec: Number(env.mediaDurationSec.toFixed(2)),
+    speechDensityPerMin: Number(env.speechDensityPerMin.toFixed(2)),
+    win1: {
+      startSec: Number(env.win1.startSec.toFixed(3)),
+      durationSec: Number(env.win1.durationSec.toFixed(3)),
+      frameCount: env.win1.mask.length,
+      bitmapBase64: packMaskToBase64(env.win1.mask),
+    },
+    win2: env.win2
+      ? {
+          startSec: Number(env.win2.startSec.toFixed(3)),
+          durationSec: Number(env.win2.durationSec.toFixed(3)),
+          frameCount: env.win2.mask.length,
+          bitmapBase64: packMaskToBase64(env.win2.mask),
+        }
+      : null,
+  };
+}
+
+function deserializeEnvelope(entry: PersistedEnvelopeCacheEntry): StreamSpeechEnvelope {
+  return {
+    mediaDurationSec: entry.mediaDurationSec,
+    speechDensityPerMin: entry.speechDensityPerMin,
+    win1: {
+      startSec: entry.win1.startSec,
+      durationSec: entry.win1.durationSec,
+      mask: unpackMaskFromBase64(entry.win1.bitmapBase64, entry.win1.frameCount),
+    },
+    win2: entry.win2
+      ? {
+          startSec: entry.win2.startSec,
+          durationSec: entry.win2.durationSec,
+          mask: unpackMaskFromBase64(entry.win2.bitmapBase64, entry.win2.frameCount),
+        }
+      : null,
+  };
+}
+
+function ensureEnvelopeCacheLoaded(envCacheFile: string): void {
+  if (loadedEnvCacheFiles.has(envCacheFile)) return;
+  loadedEnvCacheFiles.add(envCacheFile);
+  try {
+    if (!fs.existsSync(envCacheFile)) return;
+    const raw = fs.readFileSync(envCacheFile, 'utf8');
+    const parsed = JSON.parse(raw) as PersistedEnvelopeCacheEntry[];
+    if (!Array.isArray(parsed)) return;
+    const now = Date.now();
+    for (const entry of parsed) {
+      if (
+        entry &&
+        typeof entry.key === 'string' &&
+        typeof entry.expiresAtMs === 'number' &&
+        entry.expiresAtMs > now &&
+        entry.win1?.bitmapBase64
+      ) {
+        envelopeMemoryCache.set(entry.key, entry);
+      }
+    }
+  } catch {
+    // non-fatal disk cache read error
+  }
+}
+
+function flushEnvelopeCacheToDisk(envCacheFile: string): void {
+  try {
+    const now = Date.now();
+    const valid: PersistedEnvelopeCacheEntry[] = [];
+    for (const [k, entry] of envelopeMemoryCache.entries()) {
+      if (entry.expiresAtMs <= now) {
+        envelopeMemoryCache.delete(k);
+        continue;
+      }
+      valid.push(entry);
+    }
+    const trimmed = valid.slice(-ENVELOPE_CACHE_MAX_ENTRIES);
+    fs.writeFileSync(envCacheFile, JSON.stringify(trimmed), 'utf8');
+  } catch {
+    // non-fatal disk cache write error
+  }
+}
+
 export function clearAlignmentCacheForTests(): void {
   alignMemoryCache.clear();
+  envelopeMemoryCache.clear();
   inFlightAlignments.clear();
+  inFlightEnvelopes.clear();
   activeJobs.clear();
+  loadedAlignCacheFiles.clear();
+  loadedEnvCacheFiles.clear();
+}
+
+export function buildStreamEnvelopeCacheKey(streamUrl: string): string {
+  const canonicalStream = canonicalizeStreamSourceForKey(streamUrl) || streamUrl.trim();
+  return crypto.createHash('sha256').update(canonicalStream).digest('hex').slice(0, 24);
 }
 
 export function buildServerAlignCacheKey(
   streamUrl: string,
   subtitleId: string,
-  cueHash: string
+  cueHash: string,
+  allowSwitch = false
 ): string {
-  const canonicalStream = canonicalizeStreamSourceForKey(streamUrl) || streamUrl.trim();
-  const streamHash = crypto
-    .createHash('sha256')
-    .update(canonicalStream)
-    .digest('hex')
-    .slice(0, 20);
+  const streamHash = buildStreamEnvelopeCacheKey(streamUrl).slice(0, 20);
   const cleanSubId = (subtitleId || 'sub').trim().slice(0, 120);
-  return `${streamHash}::${cleanSubId}::${cueHash}`;
+  return `${streamHash}::${cleanSubId}::${cueHash}::${allowSwitch ? 'sw1' : 'sw0'}`;
 }
 
 function isPrivateIpAddress(ip: string): boolean {
@@ -232,7 +406,9 @@ export async function validateStreamUrlForAlignment(
   if (!options?.skipDnsCheck && !(await resolveAndVerifyPublicHost(parsedExternal.hostname))) {
     return null;
   }
-  const isHls = /\.m3u8(\?|$)/i.test(parsedExternal.pathname) || /\/playlist\.m3u8/i.test(parsedExternal.pathname);
+  const isHls =
+    /\.m3u8(\?|$)/i.test(parsedExternal.pathname) ||
+    /\/playlist\.m3u8/i.test(parsedExternal.pathname);
   return {
     kind: isHls ? 'hls' : 'mp4',
     upstreamUrl: parsedExternal.toString(),
@@ -356,76 +532,6 @@ async function fetchExternalVttCues(rawVttOrProxyUrl: string): Promise<CueInterv
   }
 }
 
-export function parseSilenceDetectToSpeechSegments(
-  stderr: string,
-  totalAnalyzedSec: number
-): SpeechInterval[] {
-  const silences: SpeechInterval[] = [];
-  let pendingStart: number | null = null;
-  let observedMaxTime = 0;
-
-  for (const line of stderr.split(/\r?\n/)) {
-    const timeMatch = line.match(/time=(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)/);
-    if (timeMatch) {
-      const t =
-        parseInt(timeMatch[1], 10) * 3600 +
-        parseInt(timeMatch[2], 10) * 60 +
-        parseFloat(timeMatch[3]);
-      if (Number.isFinite(t) && t > observedMaxTime) observedMaxTime = t;
-    }
-
-    const sMatch = line.match(/silence_start:\s*([-+]?[\d.]+)/);
-    if (sMatch) {
-      const val = Math.max(0, parseFloat(sMatch[1]));
-      if (Number.isFinite(val)) {
-        pendingStart = val;
-        if (val > observedMaxTime) observedMaxTime = val;
-      }
-      continue;
-    }
-    const eMatch = line.match(/silence_end:\s*([-+]?[\d.]+)/);
-    if (eMatch) {
-      const endVal = Math.max(0, parseFloat(eMatch[1]));
-      const startVal = pendingStart !== null ? pendingStart : 0;
-      pendingStart = null;
-      if (Number.isFinite(endVal) && endVal > startVal) {
-        silences.push({ start: startVal, end: endVal });
-        if (endVal > observedMaxTime) observedMaxTime = endVal;
-      }
-    }
-  }
-
-  const maxDur = Math.max(totalAnalyzedSec, observedMaxTime);
-  if (pendingStart !== null && maxDur > pendingStart) {
-    silences.push({ start: pendingStart, end: maxDur });
-  }
-
-  silences.sort((a, b) => a.start - b.start);
-  const rawSpeech: SpeechInterval[] = [];
-  let cursor = 0;
-  for (const sil of silences) {
-    if (sil.start > cursor + 0.12) {
-      rawSpeech.push({ start: cursor, end: sil.start });
-    }
-    if (sil.end > cursor) cursor = sil.end;
-  }
-  if (maxDur > cursor + 0.12) {
-    rawSpeech.push({ start: cursor, end: maxDur });
-  }
-
-  // Merge micro-pauses (< 0.18s) inside natural speech phrases
-  const merged: SpeechInterval[] = [];
-  for (const seg of rawSpeech) {
-    const prev = merged[merged.length - 1];
-    if (prev && seg.start - prev.end < 0.18) {
-      prev.end = Math.max(prev.end, seg.end);
-    } else {
-      merged.push({ ...seg });
-    }
-  }
-  return merged.filter((s) => s.end - s.start >= 0.15);
-}
-
 function stripSpoofedImageHeaderFromTs(chunk: Buffer): Buffer {
   if (chunk.length < 32) return chunk;
   const isFakePng = chunk[0] === 0x89 && chunk[1] === 0x50 && chunk[2] === 0x4e && chunk[3] === 0x47;
@@ -456,11 +562,112 @@ function resolveFfmpegBinary(): string {
   return 'ffmpeg';
 }
 
-function runFfmpegOnUrl(
+function parseDurationFromFfmpegStderr(stderr: string): number {
+  const m = stderr.match(/Duration:\s*(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)/i);
+  if (!m) return 0;
+  const sec = parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + parseFloat(m[3]);
+  return Number.isFinite(sec) && sec > 0 ? sec : 0;
+}
+
+/**
+ * Streaming 16 kHz mono s16le accumulator -> 50 ms RMS frame energies.
+ */
+class PcmFrameRmsAccumulator {
+  private carry = Buffer.alloc(0);
+  public readonly rmsFrames: number[] = [];
+
+  push(chunk: Buffer): void {
+    const data = this.carry.length > 0 ? Buffer.concat([this.carry, chunk]) : chunk;
+    let offset = 0;
+    while (offset + BYTES_PER_FRAME <= data.length) {
+      let sumSq = 0;
+      for (let i = 0; i < BYTES_PER_FRAME; i += 2) {
+        const sample = data.readInt16LE(offset + i);
+        sumSq += sample * sample;
+      }
+      const rms = Math.sqrt(sumSq / SAMPLES_PER_FRAME) / 32768;
+      this.rmsFrames.push(rms);
+      offset += BYTES_PER_FRAME;
+    }
+    this.carry = offset < data.length ? Buffer.from(data.subarray(offset)) : Buffer.alloc(0);
+  }
+}
+
+/**
+ * Computes an adaptive noise-floor threshold over 50 ms RMS frame energies
+ * and produces a smoothed binary speech mask.
+ */
+export function computeSpeechMaskFromRmsFrames(rmsFrames: ArrayLike<number>): {
+  mask: Uint8Array;
+  activeFrames: number;
+  noiseFloor: number;
+  threshold: number;
+} {
+  const len = rmsFrames.length;
+  const empty = new Uint8Array(len);
+  if (len === 0) {
+    return { mask: empty, activeFrames: 0, noiseFloor: 0, threshold: 0 };
+  }
+
+  const nonZero: number[] = [];
+  for (let i = 0; i < len; i++) {
+    const v = rmsFrames[i];
+    if (Number.isFinite(v) && v > 1e-6) {
+      nonZero.push(v);
+    }
+  }
+  if (nonZero.length < 10) {
+    return { mask: empty, activeFrames: 0, noiseFloor: 0, threshold: 0 };
+  }
+
+  nonZero.sort((a, b) => a - b);
+  const p15 = nonZero[Math.min(nonZero.length - 1, Math.floor(nonZero.length * 0.15))];
+  const p92 = nonZero[Math.min(nonZero.length - 1, Math.floor(nonZero.length * 0.92))];
+  if (p92 <= 1e-4) {
+    return { mask: empty, activeFrames: 0, noiseFloor: p15, threshold: p15 };
+  }
+
+  const threshold = Math.min(
+    p92 * 0.65,
+    Math.max(1e-4, p15 * 2.5, p15 + 0.18 * Math.max(0, p92 - p15))
+  );
+
+  const raw = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    if (rmsFrames[i] >= threshold) {
+      raw[i] = 1;
+    }
+  }
+
+  // Smooth <= 100 ms micro-pauses inside speech and strip isolated 50 ms clicks
+  const mask = new Uint8Array(raw);
+  for (let i = 1; i < len - 1; i++) {
+    if (mask[i] === 0 && raw[i - 1] === 1 && (raw[i + 1] === 1 || (i + 2 < len && raw[i + 2] === 1))) {
+      mask[i] = 1;
+    }
+  }
+  let activeFrames = 0;
+  for (let i = 0; i < len; i++) {
+    if (mask[i] === 1) {
+      const hasPrev = i > 0 && mask[i - 1] === 1;
+      const hasNext = i + 1 < len && mask[i + 1] === 1;
+      if (!hasPrev && !hasNext) {
+        mask[i] = 0;
+      } else {
+        activeFrames += 1;
+      }
+    }
+  }
+
+  return { mask, activeFrames, noiseFloor: p15, threshold };
+}
+
+function runFfmpegPcmOnUrl(
   upstreamUrl: string,
   headers: Record<string, string>,
-  maxSec = MAX_ANALYZE_DURATION_SEC
-): Promise<{ ok: boolean; stderr: string }> {
+  startSec: number,
+  durationSec: number
+): Promise<{ ok: boolean; rmsFrames: number[]; mediaDurationSec: number }> {
   return new Promise((resolve) => {
     const ffBin = resolveFfmpegBinary();
     const headerLines = Object.entries(headers)
@@ -471,191 +678,78 @@ function runFfmpegOnUrl(
       '-protocol_whitelist',
       'http,https,tcp,tls,crypto',
       ...(headerLines ? ['-headers', `${headerLines}\r\n`] : []),
+      ...(startSec > 0 ? ['-ss', String(startSec)] : []),
       '-i',
       upstreamUrl,
       '-t',
-      String(maxSec),
+      String(durationSec),
       '-vn',
       '-sn',
       '-dn',
       '-af',
-      'highpass=f=220,lowpass=f=3400,silencedetect=noise=-32dB:d=0.4',
+      'highpass=f=220,lowpass=f=3400',
+      '-ar',
+      String(PCM_SAMPLE_RATE),
+      '-ac',
+      '1',
       '-f',
-      'null',
-      '-',
+      's16le',
+      '-acodec',
+      'pcm_s16le',
+      'pipe:1',
     ];
 
     const proc = spawn(ffBin, args, {
       shell: false,
-      stdio: ['ignore', 'ignore', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
+    const acc = new PcmFrameRmsAccumulator();
     let stderr = '';
+
     const timer = setTimeout(() => {
       try {
         proc.kill('SIGKILL');
       } catch {
         // ignore
       }
-      resolve({ ok: false, stderr });
-    }, 45_000);
+      resolve({
+        ok: acc.rmsFrames.length > 40,
+        rmsFrames: acc.rmsFrames,
+        mediaDurationSec: parseDurationFromFfmpegStderr(stderr),
+      });
+    }, 35_000);
 
+    proc.stdout.on('data', (chunk: Buffer) => {
+      acc.push(chunk);
+    });
     proc.stderr.on('data', (chunk: Buffer) => {
-      if (stderr.length < 1_000_000) {
+      if (stderr.length < 256_000) {
         stderr += chunk.toString('utf8');
       }
     });
     proc.on('error', () => {
       clearTimeout(timer);
-      resolve({ ok: false, stderr });
+      resolve({ ok: false, rmsFrames: [], mediaDurationSec: 0 });
     });
     proc.on('close', (code) => {
       clearTimeout(timer);
-      const hasSilenceInfo = /silence_start:|silence_end:|time=\d{2}:/i.test(stderr);
-      resolve({ ok: code === 0 || hasSilenceInfo, stderr });
+      resolve({
+        ok: (code === 0 || acc.rmsFrames.length > 80) && acc.rmsFrames.length > 40,
+        rmsFrames: acc.rmsFrames,
+        mediaDurationSec: parseDurationFromFfmpegStderr(stderr),
+      });
     });
   });
 }
 
-async function safeFetchText(
-  url: string,
+async function runFfmpegPcmOnHlsSegments(
+  segments: Array<{ uri: string; durationSec: number }>,
+  initMapUri: string | null,
+  mediaBaseUrl: string,
   headers: Record<string, string>,
-  timeoutMs = 7000
-): Promise<{ text: string; finalUrl: string } | null> {
-  let cur = url;
-  for (let hop = 0; hop <= 3; hop++) {
-    const parsed = parseSafeExternalHttpUrl(cur);
-    if (!parsed || !(await resolveAndVerifyPublicHost(parsed.hostname))) return null;
-    const res = await fetch(cur, {
-      signal: AbortSignal.timeout(timeoutMs),
-      headers: hop === 0 ? headers : { 'User-Agent': headers['User-Agent'] || 'Mozilla/5.0' },
-      redirect: 'manual',
-    });
-    if (res.status >= 300 && res.status < 400) {
-      const loc = res.headers.get('location');
-      await res.body?.cancel().catch(() => {});
-      if (!loc || hop === 3) return null;
-      cur = new URL(loc, cur).toString();
-      continue;
-    }
-    if (!res.ok) return null;
-    const text = await res.text();
-    return { text, finalUrl: cur };
-  }
-  return null;
-}
-
-async function extractSpeechFromStream(
-  target: ValidatedStreamTarget
-): Promise<{ ok: boolean; speech: SpeechInterval[]; analyzedDurationSec: number }> {
-  const headers: Record<string, string> = {
-    'User-Agent':
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
-    Accept: '*/*',
-  };
-  if (target.referer && target.referer !== 'none') {
-    headers.Referer = target.referer;
-    try {
-      headers.Origin = new URL(target.referer).origin;
-    } catch {
-      // ignore invalid origin
-    }
-  }
-
-  if (target.kind === 'mp4') {
-    const res = await runFfmpegOnUrl(target.upstreamUrl, headers, MAX_ANALYZE_DURATION_SEC);
-    if (!res.ok) return { ok: false, speech: [], analyzedDurationSec: 0 };
-    const speech = parseSilenceDetectToSpeechSegments(res.stderr, 0);
-    const maxEnd = speech.length > 0 ? speech[speech.length - 1].end : 0;
-    return {
-      ok: speech.length > 0,
-      speech,
-      analyzedDurationSec: Math.min(MAX_ANALYZE_DURATION_SEC, Math.max(maxEnd, 60)),
-    };
-  }
-
-  // HLS playlist inspection: pick lowest-bandwidth variant so 20 min extraction is lightweight
-  const master = await safeFetchText(target.upstreamUrl, headers, 7000);
-  if (!master || !master.text.includes('#EXTM3U')) {
-    return { ok: false, speech: [], analyzedDurationSec: 0 };
-  }
-
-  let mediaText = master.text;
-  let mediaBaseUrl = master.finalUrl;
-
-  if (mediaText.includes('#EXT-X-STREAM-INF')) {
-    const lines = mediaText.split(/\r?\n/);
-    let bestUri = '';
-    let bestBw = Number.POSITIVE_INFINITY;
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (line.startsWith('#EXT-X-STREAM-INF')) {
-        const bwMatch = line.match(/BANDWIDTH=(\d+)/i);
-        const bw = bwMatch ? parseInt(bwMatch[1], 10) : 9_999_999;
-        for (let j = i + 1; j < lines.length; j++) {
-          const next = lines[j].trim();
-          if (next && !next.startsWith('#')) {
-            if (bw < bestBw) {
-              bestBw = bw;
-              bestUri = next;
-            }
-            break;
-          }
-        }
-      }
-    }
-    if (bestUri) {
-      const absVar = new URL(bestUri, mediaBaseUrl).toString();
-      const variant = await safeFetchText(absVar, headers, 7000);
-      if (variant && variant.text.includes('#EXTM3U')) {
-        mediaText = variant.text;
-        mediaBaseUrl = variant.finalUrl;
-      }
-    }
-  }
-
-  if (mediaText.includes('#EXT-X-KEY')) {
-    const res = await runFfmpegOnUrl(mediaBaseUrl, headers, MAX_ANALYZE_DURATION_SEC);
-    if (!res.ok) return { ok: false, speech: [], analyzedDurationSec: 0 };
-    const speech = parseSilenceDetectToSpeechSegments(res.stderr, 0);
-    const maxEnd = speech.length > 0 ? speech[speech.length - 1].end : 0;
-    return {
-      ok: speech.length > 0,
-      speech,
-      analyzedDurationSec: Math.min(MAX_ANALYZE_DURATION_SEC, Math.max(maxEnd, 60)),
-    };
-  }
-
-  // Parse up to 20 minutes of segments and pipe stripped TS/fMP4 into ffmpeg stdin
-  const segments: Array<{ uri: string; durationSec: number }> = [];
-  let initMapUri: string | null = null;
-  let nextDur = 0;
-  let totalSec = 0;
-
-  for (const rawLine of mediaText.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    if (line.startsWith('#EXT-X-MAP:')) {
-      const m = line.match(/URI=(["'])([^"']+)\1/i);
-      if (m) initMapUri = m[2];
-      continue;
-    }
-    if (line.startsWith('#EXTINF:')) {
-      const m = line.match(/#EXTINF:\s*([\d.]+)/i);
-      nextDur = m ? parseFloat(m[1]) || 4 : 4;
-      continue;
-    }
-    if (line.startsWith('#')) continue;
-    if (totalSec >= MAX_ANALYZE_DURATION_SEC) break;
-    const dur = nextDur > 0 ? nextDur : 4;
-    segments.push({ uri: new URL(line, mediaBaseUrl).toString(), durationSec: dur });
-    totalSec += dur;
-    nextDur = 0;
-  }
-
-  if (segments.length === 0) {
-    return { ok: false, speech: [], analyzedDurationSec: 0 };
-  }
-
+  maxSec: number
+): Promise<{ ok: boolean; rmsFrames: number[] }> {
+  if (segments.length === 0) return { ok: false, rmsFrames: [] };
   const ffBin = resolveFfmpegBinary();
   const proc = spawn(
     ffBin,
@@ -664,23 +758,32 @@ async function extractSpeechFromStream(
       '-i',
       'pipe:0',
       '-t',
-      String(MAX_ANALYZE_DURATION_SEC),
+      String(maxSec),
       '-vn',
       '-sn',
       '-dn',
       '-af',
-      'highpass=f=220,lowpass=f=3400,silencedetect=noise=-32dB:d=0.4',
+      'highpass=f=220,lowpass=f=3400',
+      '-ar',
+      String(PCM_SAMPLE_RATE),
+      '-ac',
+      '1',
       '-f',
-      'null',
-      '-',
+      's16le',
+      '-acodec',
+      'pcm_s16le',
+      'pipe:1',
     ],
-    { shell: false, stdio: ['pipe', 'ignore', 'pipe'] }
+    { shell: false, stdio: ['pipe', 'pipe', 'pipe'] }
   );
 
-  let stderr = '';
+  const acc = new PcmFrameRmsAccumulator();
   let pipeClosed = false;
-  proc.stderr.on('data', (c: Buffer) => {
-    if (stderr.length < 1_000_000) stderr += c.toString('utf8');
+  proc.stdout.on('data', (chunk: Buffer) => {
+    acc.push(chunk);
+  });
+  proc.stderr.on('data', () => {
+    // drain stderr to prevent pipe backpressure
   });
   proc.stdin.on('error', () => {
     pipeClosed = true;
@@ -693,7 +796,7 @@ async function extractSpeechFromStream(
     } catch {
       // ignore
     }
-  }, 50_000);
+  }, 35_000);
 
   const writeBuffer = async (buf: Buffer) => {
     if (pipeClosed || !proc.stdin.writable) return;
@@ -762,400 +865,849 @@ async function extractSpeechFromStream(
   });
   clearTimeout(killTimer);
 
-  const speech = parseSilenceDetectToSpeechSegments(stderr, totalSec);
-  const analyzedDurationSec = Math.min(MAX_ANALYZE_DURATION_SEC, Math.max(totalSec, 1));
-  const ok = (exitCode === 0 || speech.length > 0) && speech.length > 0;
-  return { ok, speech, analyzedDurationSec };
+  const ok = (exitCode === 0 || acc.rmsFrames.length > 80) && acc.rmsFrames.length > 40;
+  return { ok, rmsFrames: acc.rmsFrames };
 }
 
-function twoPointerOverlap(a: SpeechInterval[], b: CueInterval[]): number {
-  let i = 0;
-  let j = 0;
-  let total = 0;
-  while (i < a.length && j < b.length) {
-    const lo = Math.max(a[i].start, b[j].start);
-    const hi = Math.min(a[i].end, b[j].end);
-    if (hi > lo) total += hi - lo;
-    if (a[i].end <= b[j].end) {
-      i += 1;
-    } else {
-      j += 1;
-    }
-  }
-  return total;
-}
-
-function twoPointerMappedOverlap(
-  speech: SpeechInterval[],
-  cues: CueInterval[],
-  scale: number,
-  offsetSec: number,
-  winStart = 0,
-  winEnd = Number.POSITIVE_INFINITY
-): { overlapSec: number; onsetHits: number; cueTotalSec: number; speechTotalSec: number } {
-  let i = 0;
-  let j = 0;
-  let overlapSec = 0;
-  let onsetHits = 0;
-  let cueTotalSec = 0;
-  let speechTotalSec = 0;
-
-  while (i < speech.length && speech[i].end <= winStart) i += 1;
-  let sIdx = i;
-  while (sIdx < speech.length && speech[sIdx].start < winEnd) {
-    const s = Math.max(winStart, speech[sIdx].start);
-    const e = Math.min(winEnd, speech[sIdx].end);
-    if (e > s) speechTotalSec += e - s;
-    sIdx += 1;
-  }
-
-  const invScale = 1 / scale;
-  while (j < cues.length) {
-    const cmStart = (cues[j].start - offsetSec) * invScale;
-    const cmEnd = (cues[j].end - offsetSec) * invScale;
-    if (cmEnd > winStart && cmStart < winEnd) {
-      cueTotalSec += Math.min(winEnd, cmEnd) - Math.max(winStart, cmStart);
-    }
-    if (cmStart >= winEnd) break;
-    j += 1;
-  }
-
-  j = 0;
-  while (i < speech.length && j < cues.length) {
-    const sp = speech[i];
-    if (sp.start >= winEnd) break;
-    const cmStart = (cues[j].start - offsetSec) * invScale;
-    const cmEnd = (cues[j].end - offsetSec) * invScale;
-    if (cmEnd <= winStart) {
-      j += 1;
+async function safeFetchText(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs = 7000
+): Promise<{ text: string; finalUrl: string } | null> {
+  let cur = url;
+  for (let hop = 0; hop <= 3; hop++) {
+    const parsed = parseSafeExternalHttpUrl(cur);
+    if (!parsed || !(await resolveAndVerifyPublicHost(parsed.hostname))) return null;
+    const res = await fetch(cur, {
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: hop === 0 ? headers : { 'User-Agent': headers['User-Agent'] || 'Mozilla/5.0' },
+      redirect: 'manual',
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      await res.body?.cancel().catch(() => {});
+      if (!loc || hop === 3) return null;
+      cur = new URL(loc, cur).toString();
       continue;
     }
-    if (cmStart >= winEnd) break;
-
-    const lo = Math.max(winStart, sp.start, cmStart);
-    const hi = Math.min(winEnd, sp.end, cmEnd);
-    if (hi > lo) {
-      overlapSec += hi - lo;
-      if (Math.abs(sp.start - cmStart) <= 0.45) {
-        onsetHits += 1;
-      }
-    }
-    if (sp.end <= cmEnd) {
-      i += 1;
-    } else {
-      j += 1;
-    }
+    if (!res.ok) return null;
+    const text = await res.text();
+    return { text, finalUrl: cur };
   }
-
-  return { overlapSec, onsetHits, cueTotalSec, speechTotalSec };
+  return null;
 }
 
-function scoreGlobalTransform(
-  speech: SpeechInterval[],
-  cues: CueInterval[],
-  scale: number,
-  offsetSec: number,
-  winStart = 0,
-  winEnd = Number.POSITIVE_INFINITY
-): { score: number; f1: number } {
-  const { overlapSec, onsetHits, cueTotalSec, speechTotalSec } = twoPointerMappedOverlap(
-    speech,
-    cues,
-    scale,
-    offsetSec,
-    winStart,
-    winEnd
-  );
-  if (cueTotalSec <= 0.1 || speechTotalSec <= 0.1) {
-    return { score: 0, f1: 0 };
+function computeWindow2Bounds(mediaDurationSec: number): { startSec: number; durationSec: number } | null {
+  if (!Number.isFinite(mediaDurationSec) || mediaDurationSec < WINDOW2_MIN_MEDIA_DURATION_SEC) {
+    return null;
   }
-  const precision = overlapSec / cueTotalSec;
-  const recall = overlapSec / speechTotalSec;
-  const f1 = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
-  const score = overlapSec * 2.0 + onsetHits * 1.4 - Math.max(0, cueTotalSec - overlapSec) * 0.45;
-  return { score, f1 };
+  const desiredEnd = Math.min(mediaDurationSec, mediaDurationSec * 0.8);
+  let startSec = mediaDurationSec * 0.7;
+  let durationSec = desiredEnd - startSec;
+  if (durationSec < WINDOW2_MIN_DURATION_SEC) {
+    startSec = Math.max(WINDOW1_MAX_SEC + 30, Math.min(mediaDurationSec - WINDOW2_MIN_DURATION_SEC, startSec));
+    durationSec = Math.min(WINDOW2_MIN_DURATION_SEC, mediaDurationSec - startSec);
+  } else if (durationSec > WINDOW2_MAX_DURATION_SEC) {
+    durationSec = WINDOW2_MAX_DURATION_SEC;
+  }
+  if (startSec < WINDOW1_MAX_SEC + 20 || durationSec < 180) {
+    return null;
+  }
+  return { startSec, durationSec };
+}
+
+export function buildEnvelopeFromWindowRms(params: {
+  win1StartSec: number;
+  win1Rms: ArrayLike<number>;
+  win2StartSec?: number;
+  win2Rms?: ArrayLike<number> | null;
+  mediaDurationSec: number;
+}): StreamSpeechEnvelope | null {
+  const m1 = computeSpeechMaskFromRmsFrames(params.win1Rms);
+  if (m1.activeFrames < 10) return null;
+
+  const win1Duration = m1.mask.length * FRAME_SEC;
+  let win2: SpeechEnvelopeWindow | null = null;
+  let totalSpeechFrames = m1.activeFrames;
+  let totalWindowMinutes = Math.max(0.1, win1Duration / 60);
+
+  if (params.win2Rms && params.win2Rms.length > 40 && typeof params.win2StartSec === 'number') {
+    const m2 = computeSpeechMaskFromRmsFrames(params.win2Rms);
+    if (m2.activeFrames >= 10) {
+      const win2Duration = m2.mask.length * FRAME_SEC;
+      win2 = {
+        startSec: params.win2StartSec,
+        durationSec: win2Duration,
+        mask: m2.mask,
+      };
+      totalSpeechFrames += m2.activeFrames;
+      totalWindowMinutes += win2Duration / 60;
+    }
+  }
+
+  // Approximate speech bursts/min (count rising edges in speech mask) as comparable density metric
+  let bursts = 0;
+  for (let i = 0; i < m1.mask.length; i++) {
+    if (m1.mask[i] === 1 && (i === 0 || m1.mask[i - 1] === 0)) bursts += 1;
+  }
+  if (win2) {
+    for (let i = 0; i < win2.mask.length; i++) {
+      if (win2.mask[i] === 1 && (i === 0 || win2.mask[i - 1] === 0)) bursts += 1;
+    }
+  }
+  void totalSpeechFrames;
+  const speechDensityPerMin = bursts / totalWindowMinutes;
+
+  return {
+    win1: {
+      startSec: params.win1StartSec,
+      durationSec: win1Duration,
+      mask: m1.mask,
+    },
+    win2,
+    mediaDurationSec: Math.max(win1Duration, params.mediaDurationSec || win1Duration),
+    speechDensityPerMin: Number(speechDensityPerMin.toFixed(2)),
+  };
+}
+
+async function extractStreamSpeechEnvelope(
+  target: ValidatedStreamTarget
+): Promise<StreamSpeechEnvelope | null> {
+  const headers: Record<string, string> = {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+    Accept: '*/*',
+  };
+  if (target.referer && target.referer !== 'none') {
+    headers.Referer = target.referer;
+    try {
+      headers.Origin = new URL(target.referer).origin;
+    } catch {
+      // ignore invalid origin
+    }
+  }
+
+  if (target.kind === 'mp4') {
+    const w1 = await runFfmpegPcmOnUrl(target.upstreamUrl, headers, 0, WINDOW1_MAX_SEC);
+    if (!w1.ok) return null;
+    const totalDur = Math.max(w1.mediaDurationSec, w1.rmsFrames.length * FRAME_SEC);
+    const w2Bounds = computeWindow2Bounds(totalDur);
+    let w2Rms: number[] | null = null;
+    if (w2Bounds) {
+      const w2 = await runFfmpegPcmOnUrl(
+        target.upstreamUrl,
+        headers,
+        w2Bounds.startSec,
+        w2Bounds.durationSec
+      );
+      if (w2.ok) w2Rms = w2.rmsFrames;
+    }
+    return buildEnvelopeFromWindowRms({
+      win1StartSec: 0,
+      win1Rms: w1.rmsFrames,
+      win2StartSec: w2Bounds?.startSec,
+      win2Rms: w2Rms,
+      mediaDurationSec: totalDur,
+    });
+  }
+
+  // HLS playlist inspection: choose lowest-bandwidth variant so audio decoding stays lightweight
+  const master = await safeFetchText(target.upstreamUrl, headers, 7000);
+  if (!master || !master.text.includes('#EXTM3U')) {
+    return null;
+  }
+
+  let mediaText = master.text;
+  let mediaBaseUrl = master.finalUrl;
+
+  if (mediaText.includes('#EXT-X-STREAM-INF')) {
+    const lines = mediaText.split(/\r?\n/);
+    let bestUri = '';
+    let bestBw = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (line.startsWith('#EXT-X-STREAM-INF')) {
+        const bwMatch = line.match(/BANDWIDTH=(\d+)/i);
+        const bw = bwMatch ? parseInt(bwMatch[1], 10) : 9_999_999;
+        for (let j = i + 1; j < lines.length; j++) {
+          const next = lines[j].trim();
+          if (next && !next.startsWith('#')) {
+            if (bw < bestBw) {
+              bestBw = bw;
+              bestUri = next;
+            }
+            break;
+          }
+        }
+      }
+    }
+    if (bestUri) {
+      const absVar = new URL(bestUri, mediaBaseUrl).toString();
+      const variant = await safeFetchText(absVar, headers, 7000);
+      if (variant && variant.text.includes('#EXTM3U')) {
+        mediaText = variant.text;
+        mediaBaseUrl = variant.finalUrl;
+      }
+    }
+  }
+
+  if (mediaText.includes('#EXT-X-KEY')) {
+    const w1 = await runFfmpegPcmOnUrl(mediaBaseUrl, headers, 0, WINDOW1_MAX_SEC);
+    if (!w1.ok) return null;
+    const totalDur = Math.max(w1.mediaDurationSec, w1.rmsFrames.length * FRAME_SEC);
+    const w2Bounds = computeWindow2Bounds(totalDur);
+    let w2Rms: number[] | null = null;
+    if (w2Bounds) {
+      const w2 = await runFfmpegPcmOnUrl(
+        mediaBaseUrl,
+        headers,
+        w2Bounds.startSec,
+        w2Bounds.durationSec
+      );
+      if (w2.ok) w2Rms = w2.rmsFrames;
+    }
+    return buildEnvelopeFromWindowRms({
+      win1StartSec: 0,
+      win1Rms: w1.rmsFrames,
+      win2StartSec: w2Bounds?.startSec,
+      win2Rms: w2Rms,
+      mediaDurationSec: totalDur,
+    });
+  }
+
+  // Parse all HLS segment timestamps so we know exact total runtime & extract Window 1 + Window 2
+  const allSegments: Array<{ uri: string; startSec: number; durationSec: number }> = [];
+  let initMapUri: string | null = null;
+  let nextDur = 0;
+  let cursorSec = 0;
+
+  for (const rawLine of mediaText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('#EXT-X-MAP:')) {
+      const m = line.match(/URI=(["'])([^"']+)\1/i);
+      if (m) initMapUri = m[2];
+      continue;
+    }
+    if (line.startsWith('#EXTINF:')) {
+      const m = line.match(/#EXTINF:\s*([\d.]+)/i);
+      nextDur = m ? parseFloat(m[1]) || 4 : 4;
+      continue;
+    }
+    if (line.startsWith('#')) continue;
+    const dur = nextDur > 0 ? nextDur : 4;
+    allSegments.push({
+      uri: new URL(line, mediaBaseUrl).toString(),
+      startSec: cursorSec,
+      durationSec: dur,
+    });
+    cursorSec += dur;
+    nextDur = 0;
+  }
+
+  if (allSegments.length === 0) return null;
+  const totalDur = cursorSec;
+  const win1Segments = allSegments.filter((s) => s.startSec < WINDOW1_MAX_SEC);
+  const w1 = await runFfmpegPcmOnHlsSegments(
+    win1Segments,
+    initMapUri,
+    mediaBaseUrl,
+    headers,
+    WINDOW1_MAX_SEC
+  );
+  if (!w1.ok) return null;
+
+  const w2Bounds = computeWindow2Bounds(totalDur);
+  let w2StartActual: number | undefined;
+  let w2Rms: number[] | null = null;
+  if (w2Bounds) {
+    const w2Segments = allSegments.filter(
+      (s) =>
+        s.startSec + s.durationSec >= w2Bounds.startSec &&
+        s.startSec < w2Bounds.startSec + w2Bounds.durationSec
+    );
+    if (w2Segments.length > 0) {
+      w2StartActual = w2Segments[0].startSec;
+      const w2 = await runFfmpegPcmOnHlsSegments(
+        w2Segments,
+        initMapUri,
+        mediaBaseUrl,
+        headers,
+        w2Bounds.durationSec + 8
+      );
+      if (w2.ok) w2Rms = w2.rmsFrames;
+    }
+  }
+
+  return buildEnvelopeFromWindowRms({
+    win1StartSec: 0,
+    win1Rms: w1.rmsFrames,
+    win2StartSec: w2StartActual,
+    win2Rms: w2Rms,
+    mediaDurationSec: totalDur,
+  });
+}
+
+// Lookup table for fast 16-bit population count
+const POPCOUNT16 = new Uint8Array(65536);
+for (let i = 0; i < 65536; i++) {
+  POPCOUNT16[i] = POPCOUNT16[i >> 1] + (i & 1);
+}
+
+function popcount32(x: number): number {
+  return POPCOUNT16[x & 0xffff] + POPCOUNT16[(x >>> 16) & 0xffff];
+}
+
+export function buildCueMask(
+  cues: ReadonlyArray<CueInterval>,
+  startSec: number,
+  frameCount: number
+): Uint8Array {
+  const mask = new Uint8Array(frameCount);
+  if (frameCount <= 0 || cues.length === 0) return mask;
+  const endSec = startSec + frameCount * FRAME_SEC;
+
+  for (let i = 0; i < cues.length; i++) {
+    const c = cues[i];
+    if (c.end <= startSec) continue;
+    if (c.start >= endSec) break;
+    const fStart = Math.max(0, Math.floor((c.start - startSec) / FRAME_SEC));
+    const fEnd = Math.min(frameCount, Math.ceil((c.end - startSec) / FRAME_SEC));
+    for (let k = fStart; k < fEnd; k++) {
+      mask[k] = 1;
+    }
+  }
+  return mask;
 }
 
 /**
- * Pure monotonic speech-segment <-> subtitle cue aligner.
- * Produces anchors roughly every 5 minutes plus start and end,
- * along with fitted scale, offsetSec, confidence, and median residualSec.
+ * Exact 50 ms step bit-packed cross-correlation over integer frame lags [minLagFrames .. maxLagFrames].
+ * Convention: mappedCueTime = mediaTime + shiftSec (where shiftSec = lag * 0.05).
  */
-export function alignSpeechToCues(
-  speechInput: SpeechInterval[],
-  cuesInput: CueInterval[],
-  analyzedDurationSec?: number
-): {
+export function correlateWindow50ms(
+  winMask: Uint8Array,
+  winStartSec: number,
+  cues: ReadonlyArray<CueInterval>,
+  minLagFrames = -MAX_LAG_FRAMES,
+  maxLagFrames = MAX_LAG_FRAMES
+): { shiftSec: number; score: number } {
+  const N = winMask.length;
+  if (N < 20 || cues.length === 0 || maxLagFrames < minLagFrames) {
+    return { shiftSec: 0, score: 0 };
+  }
+
+  let streamOn = 0;
+  const wordCount = Math.ceil(N / 32);
+  const winWords = new Uint32Array(wordCount);
+  for (let i = 0; i < N; i++) {
+    if (winMask[i]) {
+      streamOn += 1;
+      winWords[i >>> 5] |= 1 << (i & 31);
+    }
+  }
+  if (streamOn < 8) {
+    return { shiftSec: 0, score: 0 };
+  }
+
+  const lagSpan = maxLagFrames - minLagFrames;
+  const M = N + lagSpan;
+  const cueOriginSec = winStartSec + minLagFrames * FRAME_SEC;
+  const subMask = buildCueMask(cues, cueOriginSec, M);
+
+  const subPrefix = new Int32Array(M + 1);
+  for (let i = 0; i < M; i++) {
+    subPrefix[i + 1] = subPrefix[i] + subMask[i];
+  }
+
+  // Pack 32 bit-shifted word views of subMask for O(1)-per-32-frames correlation
+  const subWordsLen = Math.ceil(M / 32) + 1;
+  const subBitViews: Uint32Array[] = Array.from({ length: 32 }, () => new Uint32Array(subWordsLen));
+  for (let b = 0; b < 32; b++) {
+    const view = subBitViews[b];
+    for (let i = b; i < M; i++) {
+      if (subMask[i]) {
+        const rel = i - b;
+        view[rel >>> 5] |= 1 << (rel & 31);
+      }
+    }
+  }
+
+  let bestScore = 0;
+  let bestLag = 0;
+
+  for (let lag = minLagFrames; lag <= maxLagFrames; lag++) {
+    const offset = lag - minLagFrames;
+    const subOn = subPrefix[offset + N] - subPrefix[offset];
+    if (subOn < 5) continue;
+
+    const wordBase = offset >>> 5;
+    const bitOff = offset & 31;
+    const subWords = subBitViews[bitOff];
+
+    let overlap = 0;
+    for (let w = 0; w < wordCount; w++) {
+      overlap += popcount32(winWords[w] & subWords[wordBase + w]);
+    }
+    if (overlap === 0) continue;
+
+    const dice = (2 * overlap) / (streamOn + subOn);
+    if (
+      dice > bestScore ||
+      (Math.abs(dice - bestScore) < 1e-6 && Math.abs(lag) < Math.abs(bestLag))
+    ) {
+      bestScore = dice;
+      bestLag = lag;
+    }
+  }
+
+  return {
+    shiftSec: Number((bestLag * FRAME_SEC).toFixed(3)),
+    score: Number(bestScore.toFixed(4)),
+  };
+}
+
+function speechWeightedCenterSec(win: SpeechEnvelopeWindow): number {
+  let sumIdx = 0;
+  let cnt = 0;
+  for (let i = 0; i < win.mask.length; i++) {
+    if (win.mask[i]) {
+      sumIdx += i;
+      cnt += 1;
+    }
+  }
+  if (cnt === 0) return win.startSec + win.durationSec * 0.5;
+  return win.startSec + (sumIdx / cnt) * FRAME_SEC;
+}
+
+function pickDensestSlice(win: SpeechEnvelopeWindow, sliceSec: number): SpeechEnvelopeWindow {
+  const sliceFrames = Math.round(sliceSec / FRAME_SEC);
+  if (win.mask.length <= sliceFrames || sliceFrames < 200) {
+    return win;
+  }
+  const strideFrames = Math.round(15 / FRAME_SEC);
+  let bestStart = 0;
+  let bestOnes = -1;
+  // Prefix sum for O(1) window density checks
+  const prefix = new Int32Array(win.mask.length + 1);
+  for (let i = 0; i < win.mask.length; i++) {
+    prefix[i + 1] = prefix[i] + win.mask[i];
+  }
+  for (let s = 0; s + sliceFrames <= win.mask.length; s += strideFrames) {
+    const ones = prefix[s + sliceFrames] - prefix[s];
+    if (ones > bestOnes) {
+      bestOnes = ones;
+      bestStart = s;
+    }
+  }
+  const tailStart = Math.max(0, win.mask.length - sliceFrames);
+  const tailOnes = prefix[win.mask.length] - prefix[tailStart];
+  if (tailOnes > bestOnes) {
+    bestStart = tailStart;
+  }
+  return {
+    startSec: win.startSec + bestStart * FRAME_SEC,
+    durationSec: sliceFrames * FRAME_SEC,
+    mask: win.mask.subarray(bestStart, bestStart + sliceFrames),
+  };
+}
+
+function measureWindowResidualsSec(
+  win: SpeechEnvelopeWindow,
+  warpedCues: CueInterval[]
+): number[] {
+  const chunkFrames = Math.round(120 / FRAME_SEC); // 120s sub-windows
+  const residuals: number[] = [];
+  const checkLagRange = Math.round(6 / FRAME_SEC); // +/- 6s residual window
+
+  for (let startIdx = 0; startIdx < win.mask.length; startIdx += chunkFrames) {
+    const endIdx = Math.min(win.mask.length, startIdx + chunkFrames);
+    if (endIdx - startIdx < 400) continue; // skip short (< 20s) tail
+    const subSlice = win.mask.subarray(startIdx, endIdx);
+    let ones = 0;
+    for (let i = 0; i < subSlice.length; i++) ones += subSlice[i];
+    if (ones < 12) continue;
+
+    const localWinStart = win.startSec + startIdx * FRAME_SEC;
+    const localCorr = correlateWindow50ms(
+      subSlice,
+      localWinStart,
+      warpedCues,
+      -checkLagRange,
+      checkLagRange
+    );
+    if (localCorr.score >= 0.25) {
+      residuals.push(Math.abs(localCorr.shiftSec));
+    } else {
+      residuals.push(1.5);
+    }
+  }
+  return residuals;
+}
+
+interface AlignmentCandidate {
   anchors: AlignmentAnchor[];
   scale: number;
   offsetSec: number;
-  confidence: number;
+  score1: number;
+  score2: number;
   residualSec: number;
-} | null {
-  const speech = [...speechInput]
-    .filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start)
-    .sort((a, b) => a.start - b.start);
-  const cues = [...cuesInput]
-    .filter((c) => Number.isFinite(c.start) && Number.isFinite(c.end) && c.end > c.start)
-    .sort((a, b) => a.start - b.start);
+  confidence: number;
+}
 
-  if (speech.length < 5 || cues.length < 8) return null;
+function finalizeCandidate(
+  envelope: StreamSpeechEnvelope,
+  cues: ReadonlyArray<CueInterval>,
+  initScale: number,
+  initOffsetSec: number,
+  initAnchors: AlignmentAnchor[]
+): AlignmentCandidate {
+  let scale = Math.max(0.85, Math.min(1.18, initScale));
+  let offsetSec = Number(initOffsetSec.toFixed(3));
+  let anchors = initAnchors;
 
-  const totalDur = Math.max(
-    analyzedDurationSec || 0,
-    speech[speech.length - 1].end
-  );
-  if (totalDur <= 5) return null;
-
-  // 1) Coarse local offset scan on compact early & late windows to discover (scale, offsetSec) hypotheses
-  const earlyEnd = Math.min(totalDur, Math.max(60, Math.min(140, totalDur * 0.2)));
-  const lateStart = Math.max(0, totalDur - Math.max(60, Math.min(140, totalDur * 0.2)));
-  const earlyCenter = earlyEnd * 0.5;
-  const lateCenter = (lateStart + totalDur) * 0.5;
-
-  const findTopLocalOffsets = (wStart: number, wEnd: number, topK = 8): number[] => {
-    const candidates: Array<{ off: number; score: number }> = [];
-    for (let off = -90; off <= 90.001; off += 0.5) {
-      const { score } = scoreGlobalTransform(speech, cues, 1, off, wStart, wEnd);
-      candidates.push({ off: Number(off.toFixed(2)), score });
-    }
-    candidates.sort((a, b) => b.score - a.score);
-    const chosen: number[] = [];
-    for (const c of candidates) {
-      if (chosen.every((x) => Math.abs(x - c.off) >= 1.2)) {
-        chosen.push(c.off);
-        if (chosen.length >= topK) break;
-      }
-    }
-    return chosen;
+  const warp = (s: number, o: number): CueInterval[] => {
+    const inv = 1 / s;
+    return cues.map((c) => ({
+      start: (c.start - o) * inv,
+      end: (c.end - o) * inv,
+    }));
   };
 
-  const earlyOffsets = findTopLocalOffsets(0, earlyEnd, 8);
-  const lateOffsets = findTopLocalOffsets(lateStart, totalDur, 8);
-
-  const hypotheses: Array<{ scale: number; offsetSec: number }> = [];
-  const scaleGrid = new Set<number>([
-    1.0,
-    24 / 23.976,
-    23.976 / 24,
-    25 / 23.976,
-    23.976 / 25,
-    25 / 24,
-    24 / 25,
-  ]);
-  for (let s = 0.952; s <= 1.0521; s += 0.0025) {
-    scaleGrid.add(Number(s.toFixed(4)));
-  }
-
-  for (const d1 of earlyOffsets) {
-    for (const s of scaleGrid) {
-      hypotheses.push({ scale: s, offsetSec: d1 - earlyCenter * (s - 1) });
-    }
-    if (lateCenter - earlyCenter > 20) {
-      for (const d2 of lateOffsets) {
-        const sEst = 1 + (d2 - d1) / (lateCenter - earlyCenter);
-        if (sEst >= 0.94 && sEst <= 1.06) {
-          const oEst = d1 - earlyCenter * (sEst - 1);
-          hypotheses.push({ scale: sEst, offsetSec: oEst });
-        }
-      }
-    }
-  }
-
-  let bestScale = 1;
-  let bestOffset = 0;
-  let bestScore = Number.NEGATIVE_INFINITY;
-  let bestF1 = 0;
-
-  for (const h of hypotheses) {
-    const res = scoreGlobalTransform(speech, cues, h.scale, h.offsetSec, 0, totalDur);
-    if (res.score > bestScore) {
-      bestScore = res.score;
-      bestScale = h.scale;
-      bestOffset = h.offsetSec;
-      bestF1 = res.f1;
-    }
-  }
-
-  // Fine coordinate refinement around best (scale, offsetSec)
-  const scaleSpan = 0.008;
-  for (let s = bestScale - scaleSpan; s <= bestScale + scaleSpan + 1e-9; s += 0.0005) {
-    if (s < 0.94 || s > 1.06) continue;
-    const midMedia = totalDur * 0.5;
-    const midCue = midMedia * bestScale + bestOffset;
-    const oAnchor = midCue - midMedia * s;
-    for (let doff = -1.2; doff <= 1.201; doff += 0.15) {
-      const res = scoreGlobalTransform(speech, cues, s, oAnchor + doff, 0, totalDur);
-      if (res.score > bestScore) {
-        bestScore = res.score;
-        bestScale = s;
-        bestOffset = oAnchor + doff;
-        bestF1 = res.f1;
-      }
-    }
-  }
-
-  // Ultra-fine 0.03s offset + 0.0001 scale pass
-  const fineBaseScale = bestScale;
-  const fineBaseOffset = bestOffset;
-  for (let ds = -0.0008; ds <= 0.000801; ds += 0.0001) {
-    const s = fineBaseScale + ds;
-    const midMedia = totalDur * 0.5;
-    const oAnchor = midMedia * fineBaseScale + fineBaseOffset - midMedia * s;
-    for (let doff = -0.35; doff <= 0.351; doff += 0.03) {
-      const res = scoreGlobalTransform(speech, cues, s, oAnchor + doff, 0, totalDur);
-      if (res.score > bestScore) {
-        bestScore = res.score;
-        bestScale = s;
-        bestOffset = oAnchor + doff;
-        bestF1 = res.f1;
-      }
-    }
-  }
-
-  // 2) Divide into >= 5 windows (start + ~every 5 min + end) and run Monotonic DP
-  const windowCount =
-    totalDur >= 1000
-      ? 5 // start (~60-90s), ~5m, ~10m, ~15m, end (~18-19m)
-      : Math.max(5, Math.min(6, Math.ceil(totalDur / 240) + 1));
-
-  const windowSpan = totalDur / windowCount;
-  const windows = Array.from({ length: windowCount }, (_, idx) => {
-    const wStart = idx * windowSpan;
-    const wEnd = Math.min(totalDur, (idx + 1) * windowSpan);
-    const mediaCenter =
-      idx === 0
-        ? Math.min(wEnd * 0.65, Math.max(wStart + 15, speech[0].start + 20))
-        : idx === windowCount - 1
-        ? Math.max(wStart + (wEnd - wStart) * 0.5, totalDur - Math.min(90, windowSpan * 0.45))
-        : (wStart + wEnd) * 0.5;
-    return { wStart, wEnd, mediaCenter };
-  });
-
-  // For each window, evaluate candidate local shifts delta in [-4.0 .. +4.0] step 0.05s
-  const DELTAS: number[] = [];
-  for (let d = -4.0; d <= 4.001; d += 0.05) {
-    DELTAS.push(Number(d.toFixed(2)));
-  }
-
-  const windowCandidates: Array<
-    Array<{ delta: number; cue: number; score: number; f1: number }>
-  > = windows.map((w) => {
-    return DELTAS.map((delta) => {
-      const { score, f1 } = scoreGlobalTransform(
-        speech,
-        cues,
-        bestScale,
-        bestOffset + delta,
-        w.wStart,
-        w.wEnd
-      );
-      return {
-        delta,
-        cue: w.mediaCenter * bestScale + bestOffset + delta,
-        score,
-        f1,
-      };
-    });
-  });
-
-  // 1D Monotonic DP across windows
-  const numD = DELTAS.length;
-  const dp: number[][] = Array.from({ length: windowCount }, () =>
-    new Array(numD).fill(Number.NEGATIVE_INFINITY)
-  );
-  const back: number[][] = Array.from({ length: windowCount }, () =>
-    new Array(numD).fill(-1)
+  // Refine (scale, offsetSec) locally within +/- 2s at full Window 1 & Window 2
+  const refineRange = Math.round(2.5 / FRAME_SEC);
+  let wCues = warp(scale, offsetSec);
+  const full1 = correlateWindow50ms(
+    envelope.win1.mask,
+    envelope.win1.startSec,
+    wCues,
+    -refineRange,
+    refineRange
   );
 
-  for (let j = 0; j < numD; j++) {
-    const c = windowCandidates[0][j];
-    dp[0][j] = c.score - Math.abs(c.delta) * 0.15;
-  }
+  let score2 = full1.score;
+  if (envelope.win2 && envelope.win2.mask.length >= 200) {
+    const m1 = speechWeightedCenterSec(envelope.win1);
+    const m2 = speechWeightedCenterSec(envelope.win2);
+    const full2 = correlateWindow50ms(
+      envelope.win2.mask,
+      envelope.win2.startSec,
+      wCues,
+      -refineRange,
+      refineRange
+    );
+    score2 = full2.score;
 
-  for (let i = 1; i < windowCount; i++) {
-    for (let j = 0; j < numD; j++) {
-      const cur = windowCandidates[i][j];
-      let bestPrev = Number.NEGATIVE_INFINITY;
-      let bestK = -1;
-      for (let k = 0; k < numD; k++) {
-        const prev = windowCandidates[i - 1][k];
-        if (cur.cue <= prev.cue + 1) continue; // strict monotonic progression
-        const jumpCost = Math.abs(cur.delta - prev.delta) * 1.1;
-        const val = dp[i - 1][k] + cur.score - jumpCost - Math.abs(cur.delta) * 0.1;
-        if (val > bestPrev) {
-          bestPrev = val;
-          bestK = k;
-        }
+    if (m2 - m1 >= 120 && full1.score >= 0.3 && full2.score >= 0.3) {
+      const c1 = Math.max(0, (m1 + full1.shiftSec) * scale + offsetSec);
+      const c2 = Math.max(0, (m2 + full2.shiftSec) * scale + offsetSec);
+      if (c2 > c1 + 10) {
+        const fit = fitLinearCalibration([
+          { media: m1, cue: c1 },
+          { media: m2, cue: c2 },
+        ]);
+        scale = fit.scale;
+        offsetSec = fit.offsetSec;
+        anchors = fit.anchors;
+        wCues = warp(scale, offsetSec);
       }
-      dp[i][j] = bestPrev;
-      back[i][j] = bestK;
+    } else if (Math.abs(full1.shiftSec) >= FRAME_SEC && full1.score >= 0.3) {
+      offsetSec = Number((offsetSec + full1.shiftSec * scale).toFixed(3));
+      anchors = anchors.map((a) => ({
+        media: a.media,
+        cue: Number(Math.max(0, a.media * scale + offsetSec).toFixed(3)),
+      }));
+      wCues = warp(scale, offsetSec);
     }
+  } else if (Math.abs(full1.shiftSec) >= FRAME_SEC && full1.score >= 0.3) {
+    offsetSec = Number((offsetSec + full1.shiftSec * scale).toFixed(3));
+    anchors = anchors.map((a) => ({
+      media: a.media,
+      cue: Number(Math.max(0, a.media * scale + offsetSec).toFixed(3)),
+    }));
+    wCues = warp(scale, offsetSec);
   }
 
-  let bestLastIdx = 0;
-  let bestDpVal = Number.NEGATIVE_INFINITY;
-  for (let j = 0; j < numD; j++) {
-    if (dp[windowCount - 1][j] > bestDpVal) {
-      bestDpVal = dp[windowCount - 1][j];
-      bestLastIdx = j;
-    }
+  const final1 = correlateWindow50ms(
+    envelope.win1.mask,
+    envelope.win1.startSec,
+    wCues,
+    -20,
+    20
+  );
+  const score1 = Number(final1.score.toFixed(3));
+
+  if (envelope.win2 && envelope.win2.mask.length >= 200) {
+    const final2 = correlateWindow50ms(
+      envelope.win2.mask,
+      envelope.win2.startSec,
+      wCues,
+      -20,
+      20
+    );
+    score2 = Number(final2.score.toFixed(3));
+  } else {
+    score2 = score1;
   }
 
-  const chosenIdx = new Array<number>(windowCount).fill(0);
-  chosenIdx[windowCount - 1] = bestLastIdx;
-  for (let i = windowCount - 1; i > 0; i--) {
-    const prevIdx = back[i][chosenIdx[i]];
-    chosenIdx[i - 1] = prevIdx >= 0 ? prevIdx : chosenIdx[i];
-  }
-
-  const anchors: AlignmentAnchor[] = [];
-  const windowF1s: number[] = [];
-  for (let i = 0; i < windowCount; i++) {
-    const picked = windowCandidates[i][chosenIdx[i]];
-    windowF1s.push(picked.f1);
-    anchors.push({
-      media: Number(windows[i].mediaCenter.toFixed(3)),
-      cue: Number(Math.max(0, picked.cue).toFixed(3)),
-    });
-  }
-
-  const fit = fitLinearCalibration(anchors);
-  const medianWindowF1 = medianNumber(windowF1s);
-
-  // Measure actual mapped speech-cue F1 and onset alignment quality to prevent false low residuals
-  const goodWindows = windowF1s.filter((f) => f >= 0.3).length;
-  const globalCheck = scoreGlobalTransform(speech, cues, fit.scale, fit.offsetSec, 0, totalDur);
-  const overallF1 = Math.max(globalCheck.f1, medianWindowF1);
-
-  let residualSec = fit.residualSec;
-  if (overallF1 < 0.32 || goodWindows < 3) {
-    // Low dialogue/speech correspondence -> reflect poor fit clearly (> 0.4s)
-    residualSec = Number(Math.max(fit.residualSec, 1.25 - overallF1).toFixed(3));
-  }
+  const chunkResiduals = [
+    ...measureWindowResidualsSec(envelope.win1, wCues),
+    ...(envelope.win2 ? measureWindowResidualsSec(envelope.win2, wCues) : []),
+  ];
+  const residualSec =
+    chunkResiduals.length > 0
+      ? Number(medianNumber(chunkResiduals).toFixed(3))
+      : score1 >= ALIGN_SCORE_THRESHOLD
+      ? 0.2
+      : 1.5;
 
   const confidence = Number(
     Math.max(
       0.05,
-      Math.min(
-        0.99,
-        overallF1 * 0.7 +
-          (goodWindows / windowCount) * 0.25 +
-          Math.max(0, 0.1 - residualSec * 0.15)
-      )
+      Math.min(0.99, score1 * 0.8 + Math.max(0, 0.25 - residualSec * 0.25))
     ).toFixed(2)
   );
 
-  // Use twoPointerOverlap sanity on total speech overlap
-  void twoPointerOverlap;
+  return {
+    anchors,
+    scale,
+    offsetSec,
+    score1,
+    score2,
+    residualSec,
+    confidence,
+  };
+}
+
+function candidateRankScore(c: AlignmentCandidate): number {
+  const passBonus =
+    c.score1 >= ALIGN_SCORE_THRESHOLD && c.residualSec <= ALIGN_RESIDUAL_THRESHOLD_SEC ? 10 : 0;
+  return passBonus + c.score1 * 0.65 + c.score2 * 0.35 - c.residualSec * 0.3;
+}
+
+/**
+ * Finds the best alignment transform `{ anchors, scale, offsetSec, score1, residualSec, confidence }`
+ * between an extracted StreamSpeechEnvelope and a subtitle track's cue intervals.
+ */
+export function alignEnvelopeWithCues(
+  envelope: StreamSpeechEnvelope,
+  cuesInput: ReadonlyArray<CueInterval>
+): {
+  anchors: AlignmentAnchor[];
+  scale: number;
+  offsetSec: number;
+  score1: number;
+  residualSec: number;
+  confidence: number;
+} | null {
+  const cues = [...cuesInput]
+    .filter((c) => Number.isFinite(c.start) && Number.isFinite(c.end) && c.end > c.start)
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+
+  if (cues.length < 8 || envelope.win1.mask.length < 40) {
+    return null;
+  }
+
+  const slice1 = pickDensestSlice(envelope.win1, 90);
+  const mediaSlice1 = speechWeightedCenterSec(slice1);
+  const mediaWin1 = speechWeightedCenterSec(envelope.win1);
+  const hasWin2 = Boolean(envelope.win2 && envelope.win2.mask.length >= 200);
+  const slice2 = hasWin2 && envelope.win2 ? pickDensestSlice(envelope.win2, 120) : null;
+  const mediaSlice2 = slice2 ? speechWeightedCenterSec(slice2) : 0;
+  const mediaWin2 = hasWin2 && envelope.win2 ? speechWeightedCenterSec(envelope.win2) : 0;
+
+  const candidates: AlignmentCandidate[] = [];
+
+  // Fast Path: scale = 1 cross-correlation on Window 1 (-120s..+120s) + narrow Window 2 drift
+  const corr1Full = correlateWindow50ms(
+    envelope.win1.mask,
+    envelope.win1.startSec,
+    cues,
+    -MAX_LAG_FRAMES,
+    MAX_LAG_FRAMES
+  );
+  candidates.push(
+    finalizeCandidate(envelope, cues, 1, corr1Full.shiftSec, [
+      {
+        media: Number(mediaWin1.toFixed(3)),
+        cue: Number(Math.max(0, mediaWin1 + corr1Full.shiftSec).toFixed(3)),
+      },
+    ])
+  );
+
+  if (hasWin2 && envelope.win2 && mediaWin2 - mediaWin1 >= 120) {
+    const span = mediaWin2 - mediaWin1;
+    // Search Window 2 within +/- max(45s, 3% of span) around Window 1 shift to prevent periodic aliasing
+    const shift1Frames = Math.round(corr1Full.shiftSec / FRAME_SEC);
+    const narrowDriftFrames = Math.round(Math.max(45, span * 0.03) / FRAME_SEC);
+    const corr2Narrow = correlateWindow50ms(
+      envelope.win2.mask,
+      envelope.win2.startSec,
+      cues,
+      shift1Frames - narrowDriftFrames,
+      shift1Frames + narrowDriftFrames
+    );
+    if (corr2Narrow.score >= 0.25) {
+      const cue1 = Math.max(0, mediaWin1 + corr1Full.shiftSec);
+      const cue2 = Math.max(0, mediaWin2 + corr2Narrow.shiftSec);
+      if (cue2 > cue1 + 10) {
+        const fit = fitLinearCalibration([
+          { media: mediaWin1, cue: cue1 },
+          { media: mediaWin2, cue: cue2 },
+        ]);
+        candidates.push(finalizeCandidate(envelope, cues, fit.scale, fit.offsetSec, fit.anchors));
+      }
+    }
+  }
+
+  let best = candidates.reduce((a, b) =>
+    candidateRankScore(b) > candidateRankScore(a) ? b : a
+  );
+
+  // If Fast Path already yields an unambiguous, crisp fit across windows, return immediately
+  if (best.score1 >= 0.55 && best.score2 >= 0.45 && best.residualSec <= 0.25) {
+    return {
+      anchors: best.anchors,
+      scale: best.scale,
+      offsetSec: best.offsetSec,
+      score1: best.score1,
+      residualSec: best.residualSec,
+      confidence: best.confidence,
+    };
+  }
+
+  // Stage 2: Framerate / Stretch hypothesis sweep across cinema ratios + [0.85 .. 1.18] grid
+  const cinemaScales = [
+    1,
+    25 / 23.976,
+    23.976 / 25,
+    25 / 24,
+    24 / 25,
+    24 / 23.976,
+    23.976 / 24,
+  ];
+  const sweepScales = [...cinemaScales];
+  for (let s = 0.85; s <= 1.1801; s += 0.015) {
+    if (!sweepScales.some((existing) => Math.abs(existing - s) < 0.005)) {
+      sweepScales.push(Number(s.toFixed(4)));
+    }
+  }
+
+  const seededHyps: Array<{ scale: number; offsetSec: number; score: number }> = [];
+  for (const s of sweepScales) {
+    const invS = 1 / s;
+    const scaledCues = cues.map((c) => ({ start: c.start * invS, end: c.end * invS }));
+    const lagLimit = Math.round(135 / FRAME_SEC);
+    const c1 = correlateWindow50ms(
+      slice1.mask,
+      slice1.startSec,
+      scaledCues,
+      -lagLimit,
+      lagLimit
+    );
+    if (c1.score >= 0.22) {
+      seededHyps.push({
+        scale: s,
+        offsetSec: c1.shiftSec * s,
+        score: c1.score,
+      });
+    }
+  }
+
+  seededHyps.sort((a, b) => b.score - a.score);
+  const topHyps = seededHyps.slice(0, 4);
+
+  for (const hyp of topHyps) {
+    const invS = 1 / hyp.scale;
+    const wCues = cues.map((c) => ({
+      start: (c.start - hyp.offsetSec) * invS,
+      end: (c.end - hyp.offsetSec) * invS,
+    }));
+
+    // Re-center slice1 locally within +/- 5s
+    const c1Local = correlateWindow50ms(slice1.mask, slice1.startSec, wCues, -100, 100);
+    const cue1 = Math.max(0, (mediaSlice1 + c1Local.shiftSec) * hyp.scale + hyp.offsetSec);
+
+    if (slice2 && mediaSlice2 - mediaSlice1 >= 120) {
+      const spanSlice = mediaSlice2 - mediaSlice1;
+      const w2LagFrames = Math.round(Math.max(30, spanSlice * 0.03) / FRAME_SEC);
+      const c2Local = correlateWindow50ms(
+        slice2.mask,
+        slice2.startSec,
+        wCues,
+        -w2LagFrames,
+        w2LagFrames
+      );
+      if (c2Local.score >= 0.22) {
+        const cue2 = Math.max(
+          0,
+          (mediaSlice2 + c2Local.shiftSec) * hyp.scale + hyp.offsetSec
+        );
+        if (cue2 > cue1 + 10) {
+          const fit = fitLinearCalibration([
+            { media: mediaSlice1, cue: cue1 },
+            { media: mediaSlice2, cue: cue2 },
+          ]);
+          candidates.push(
+            finalizeCandidate(envelope, cues, fit.scale, fit.offsetSec, fit.anchors)
+          );
+          continue;
+        }
+      }
+    }
+
+    candidates.push(
+      finalizeCandidate(envelope, cues, hyp.scale, hyp.offsetSec + c1Local.shiftSec * hyp.scale, [
+        { media: Number(mediaSlice1.toFixed(3)), cue: Number(cue1.toFixed(3)) },
+      ])
+    );
+  }
+
+  best = candidates.reduce((a, b) =>
+    candidateRankScore(b) > candidateRankScore(a) ? b : a
+  );
 
   return {
-    anchors: fit.anchors,
-    scale: fit.scale,
-    offsetSec: fit.offsetSec,
-    confidence,
-    residualSec,
+    anchors: best.anchors,
+    scale: best.scale,
+    offsetSec: best.offsetSec,
+    score1: best.score1,
+    residualSec: best.residualSec,
+    confidence: best.confidence,
   };
+}
+
+function passesQualityGate(res: { score1: number; residualSec: number } | null): boolean {
+  if (!res) return false;
+  return res.score1 >= ALIGN_SCORE_THRESHOLD && res.residualSec <= ALIGN_RESIDUAL_THRESHOLD_SEC;
+}
+
+function computeCandidatePreAndFitScore(
+  envelope: StreamSpeechEnvelope,
+  cues: CueInterval[],
+  aligned: NonNullable<ReturnType<typeof alignEnvelopeWithCues>>
+): number {
+  const lastCueEnd = cues.length > 0 ? cues[cues.length - 1].end : 0;
+  const dur = envelope.mediaDurationSec;
+  let runtimeScore = 0.5;
+  if (dur > 60 && lastCueEnd > 60) {
+    const diff = Math.abs(lastCueEnd - dur);
+    runtimeScore = Math.max(0, 1 - diff / Math.max(90, dur * 0.25));
+  }
+
+  const cuesWinSpanMin = Math.max(1, Math.min(dur, lastCueEnd) / 60);
+  const cueDensityPerMin = cues.length / cuesWinSpanMin;
+  const refDensity = Math.max(2, envelope.speechDensityPerMin);
+  const densityScore = Math.max(
+    0,
+    1 - Math.abs(cueDensityPerMin - refDensity) / Math.max(8, refDensity * 1.5)
+  );
+
+  return (
+    aligned.score1 * 0.65 +
+    runtimeScore * 0.2 +
+    densityScore * 0.15 -
+    aligned.residualSec * 0.25
+  );
 }
 
 export interface AlignTrackRequest {
@@ -1174,6 +1726,7 @@ export interface AlignTrackRequest {
   streamUrl?: string;
   cueStarts?: number[];
   cueIntervals?: CueInterval[];
+  candidateSubtitles?: SubtitleTrackOption[];
   allowSwitch?: boolean;
   hasManualAlignment?: boolean;
   skipDnsCheck?: boolean;
@@ -1183,9 +1736,9 @@ export interface AlignTrackRequest {
 export async function runAudioAlignmentPipeline(
   params: AlignTrackRequest,
   deps?: {
-    extractSpeechFn?: (
+    extractEnvelopeFn?: (
       target: ValidatedStreamTarget
-    ) => Promise<{ ok: boolean; speech: SpeechInterval[]; analyzedDurationSec: number }>;
+    ) => Promise<StreamSpeechEnvelope | null>;
     fetchCuesFn?: (vttUrl: string) => Promise<CueInterval[]>;
     allowSwitchResolver?: () => Promise<{
       subtitle: SubtitleTrackOption | null;
@@ -1194,7 +1747,9 @@ export async function runAudioAlignmentPipeline(
   }
 ): Promise<ServerAlignmentResult> {
   const cacheFile = params.cacheFile || DEFAULT_CACHE_FILE;
-  ensureCacheLoaded(cacheFile);
+  const envCacheFile = resolveEnvelopeCacheFile(cacheFile);
+  ensureAlignCacheLoaded(cacheFile);
+  ensureEnvelopeCacheLoaded(envCacheFile);
 
   const streamUrl = (params.streamUrl || '').trim();
   const validatedStream = await validateStreamUrlForAlignment(streamUrl, {
@@ -1205,11 +1760,11 @@ export async function runAudioAlignmentPipeline(
       status: 'error',
       action: 'unavailable',
       reason: 'invalid_stream_url',
-      message: 'تعذر الوصول إلى صوت البث من المصدر الحالي، تم الإبقاء على التوقيت كما هو.',
+      message: 'تعذّر ضبط الترجمة لهذا المصدر',
     };
   }
 
-  // Resolve dialogue cues from explicit intervals, fetched VTT/SRT, or fallback starts
+  // Resolve primary dialogue cues
   let cues: CueInterval[] = [];
   if (Array.isArray(params.cueIntervals) && params.cueIntervals.length >= 8) {
     cues = params.cueIntervals
@@ -1243,13 +1798,14 @@ export async function runAudioAlignmentPipeline(
       status: 'error',
       action: 'unavailable',
       reason: 'insufficient_cues',
-      message: 'ملف الترجمة لا يحتوي على أسطر كافية لمحاذاتها مع الصوت.',
+      message: 'تعذّر ضبط الترجمة لهذا المصدر',
     };
   }
 
   const cueHash = computeSubHash(cues);
   const subKey = (params.subtitleId || params.rawUrl || params.vttUrl || 'track').trim();
-  const cacheKey = buildServerAlignCacheKey(streamUrl, subKey, cueHash);
+  const allowSwitch = Boolean(params.allowSwitch && !params.hasManualAlignment);
+  const cacheKey = buildServerAlignCacheKey(streamUrl, subKey, cueHash, allowSwitch);
 
   const cached = alignMemoryCache.get(cacheKey);
   if (cached && cached.expiresAtMs > Date.now()) {
@@ -1264,73 +1820,184 @@ export async function runAudioAlignmentPipeline(
     return existingFlight;
   }
 
-  const workPromise = (async (): Promise<ServerAlignmentResult> => {
-    const extraction = deps?.extractSpeechFn
-      ? await deps.extractSpeechFn(validatedStream)
-      : await extractSpeechFromStream(validatedStream);
+  const getOrExtractEnvelope = async (): Promise<StreamSpeechEnvelope | null> => {
+    const envKey = buildStreamEnvelopeCacheKey(streamUrl);
+    const cachedEnv = envelopeMemoryCache.get(envKey);
+    if (cachedEnv && cachedEnv.expiresAtMs > Date.now()) {
+      return deserializeEnvelope(cachedEnv);
+    }
+    const existingEnvFlight = inFlightEnvelopes.get(envKey);
+    if (existingEnvFlight) {
+      return existingEnvFlight;
+    }
 
-    if (!extraction.ok || extraction.speech.length < 5) {
+    const p = (async () => {
+      const env = deps?.extractEnvelopeFn
+        ? await deps.extractEnvelopeFn(validatedStream)
+        : await extractStreamSpeechEnvelope(validatedStream);
+      if (env) {
+        if (envelopeMemoryCache.size >= ENVELOPE_CACHE_MAX_ENTRIES) {
+          const oldest = envelopeMemoryCache.keys().next().value;
+          if (oldest) envelopeMemoryCache.delete(oldest);
+        }
+        envelopeMemoryCache.set(envKey, serializeEnvelope(envKey, env));
+        flushEnvelopeCacheToDisk(envCacheFile);
+      }
+      return env;
+    })();
+
+    inFlightEnvelopes.set(envKey, p);
+    try {
+      return await p;
+    } finally {
+      inFlightEnvelopes.delete(envKey);
+    }
+  };
+
+  const workPromise = (async (): Promise<ServerAlignmentResult> => {
+    const envelope = await getOrExtractEnvelope();
+    if (!envelope) {
       return {
         status: 'error',
         action: 'unavailable',
         reason: 'audio_unreachable',
-        message: 'تعذر الوصول إلى صوت البث من المصدر الحالي، تم الإبقاء على التوقيت كما هو.',
+        message: 'تعذّر ضبط الترجمة لهذا المصدر',
       };
     }
 
-    const aligned = alignSpeechToCues(
-      extraction.speech,
-      cues,
-      extraction.analyzedDurationSec
-    );
-    if (!aligned) {
-      return {
-        status: 'error',
-        action: 'unavailable',
-        reason: 'insufficient_speech',
-        message: 'تعذر استخراج بصمة صوتية واضحة للمحاذاة، تم الإبقاء على التوقيت كما هو.',
+    const primary = alignEnvelopeWithCues(envelope, cues);
+    if (primary && passesQualityGate(primary)) {
+      const coreResult: Omit<ServerAlignmentDoneResult, 'cached'> = {
+        status: 'done',
+        anchors: primary.anchors,
+        scale: primary.scale,
+        offsetSec: primary.offsetSec,
+        confidence: primary.confidence,
+        residualSec: primary.residualSec,
+        score1: primary.score1,
+        analyzedDurationSec: Number(envelope.mediaDurationSec.toFixed(1)),
+        cueHash,
+        action: 'aligned',
+        switchedSubtitle: false,
+        message: `متزامن تلقائياً · انحراف ±${primary.residualSec.toFixed(1)} ث`,
       };
+
+      if (alignMemoryCache.size >= ALIGN_CACHE_MAX_ENTRIES) {
+        const oldestKey = alignMemoryCache.keys().next().value;
+        if (oldestKey) alignMemoryCache.delete(oldestKey);
+      }
+      alignMemoryCache.set(cacheKey, {
+        key: cacheKey,
+        expiresAtMs: Date.now() + ALIGN_CACHE_TTL_MS,
+        result: coreResult,
+      });
+      flushAlignCacheToDisk(cacheFile);
+
+      return { ...coreResult, cached: false };
     }
 
-    const allowAlternatives = Boolean(params.allowSwitch && !params.hasManualAlignment);
-    let altPayload:
-      | { subtitle: SubtitleTrackOption | null; subtitles: SubtitleTrackOption[] }
-      | undefined;
-    if (allowAlternatives && deps?.allowSwitchResolver) {
-      altPayload = await deps.allowSwitchResolver();
-    }
+    // Current track did NOT pass threshold (score1 < 0.35 or residualSec > 0.4).
+    // Automatically evaluate candidate tracks using the already-cached stream speech envelope.
+    if (allowSwitch) {
+      let candidates: SubtitleTrackOption[] = Array.isArray(params.candidateSubtitles)
+        ? params.candidateSubtitles
+        : [];
+      let resolverTracks: SubtitleTrackOption[] = [];
+      if (candidates.length === 0 && deps?.allowSwitchResolver) {
+        const resolved = await deps.allowSwitchResolver();
+        resolverTracks = Array.isArray(resolved.subtitles) ? resolved.subtitles : [];
+        candidates = resolverTracks;
+      }
 
-    const coreResult: Omit<ServerAlignmentDoneResult, 'cached'> = {
-      status: 'done',
-      anchors: aligned.anchors,
-      scale: aligned.scale,
-      offsetSec: aligned.offsetSec,
-      confidence: aligned.confidence,
-      residualSec: aligned.residualSec,
-      analyzedDurationSec: Number(extraction.analyzedDurationSec.toFixed(1)),
-      cueHash,
-      action: 'aligned',
-      message:
-        aligned.residualSec <= 0.4
-          ? `تمت محاذاة الترجمة مع الصوت (انحراف ±${aligned.residualSec.toFixed(1)} ث)`
-          : `نتيجة الفحص: انحراف ±${aligned.residualSec.toFixed(1)} ث — يمكنك ضبط المعايرة يدوياً`,
-      ...(altPayload ? altPayload : {}),
-    };
+      const filteredCandidates = candidates
+        .filter(
+          (t) =>
+            t &&
+            !t.isNaturalAlt &&
+            Boolean(t.rawUrl || t.vttUrl) &&
+            t.id !== params.subtitleId &&
+            (!params.vttUrl || t.vttUrl !== params.vttUrl) &&
+            (!params.rawUrl || t.rawUrl !== params.rawUrl)
+        )
+        .slice(0, 10);
 
-    if (alignMemoryCache.size >= ALIGN_CACHE_MAX_ENTRIES) {
-      const oldestKey = alignMemoryCache.keys().next().value;
-      if (oldestKey) alignMemoryCache.delete(oldestKey);
+      let bestWinner: {
+        track: SubtitleTrackOption;
+        aligned: NonNullable<ReturnType<typeof alignEnvelopeWithCues>>;
+        cues: CueInterval[];
+        compositeScore: number;
+      } | null = null;
+
+      const fetchFn = deps?.fetchCuesFn || fetchExternalVttCues;
+      const BATCH_SIZE = 4;
+      for (let i = 0; i < filteredCandidates.length; i += BATCH_SIZE) {
+        const batch = filteredCandidates.slice(i, i + BATCH_SIZE);
+        const evaluated = await Promise.all(
+          batch.map(async (track) => {
+            try {
+              const candCues = await fetchFn(track.rawUrl || track.vttUrl);
+              if (candCues.length < 8) return null;
+              const candAligned = alignEnvelopeWithCues(envelope, candCues);
+              if (!candAligned || !passesQualityGate(candAligned)) return null;
+              const compositeScore = computeCandidatePreAndFitScore(
+                envelope,
+                candCues,
+                candAligned
+              );
+              return { track, aligned: candAligned, cues: candCues, compositeScore };
+            } catch {
+              return null;
+            }
+          })
+        );
+
+        for (const item of evaluated) {
+          if (!item) continue;
+          if (!bestWinner || item.compositeScore > bestWinner.compositeScore) {
+            bestWinner = item;
+          }
+        }
+      }
+
+      if (bestWinner) {
+        const winnerCueHash = computeSubHash(bestWinner.cues);
+        const coreResult: Omit<ServerAlignmentDoneResult, 'cached'> = {
+          status: 'done',
+          anchors: bestWinner.aligned.anchors,
+          scale: bestWinner.aligned.scale,
+          offsetSec: bestWinner.aligned.offsetSec,
+          confidence: bestWinner.aligned.confidence,
+          residualSec: bestWinner.aligned.residualSec,
+          score1: bestWinner.aligned.score1,
+          analyzedDurationSec: Number(envelope.mediaDurationSec.toFixed(1)),
+          cueHash: winnerCueHash,
+          action: 'switched',
+          switchedSubtitle: true,
+          subtitle: bestWinner.track,
+          ...(resolverTracks.length > 0 ? { subtitles: resolverTracks } : {}),
+          message: 'تم اختيار ترجمة متوافقة مع هذا المصدر',
+        };
+
+        if (alignMemoryCache.size >= ALIGN_CACHE_MAX_ENTRIES) {
+          const oldestKey = alignMemoryCache.keys().next().value;
+          if (oldestKey) alignMemoryCache.delete(oldestKey);
+        }
+        alignMemoryCache.set(cacheKey, {
+          key: cacheKey,
+          expiresAtMs: Date.now() + ALIGN_CACHE_TTL_MS,
+          result: coreResult,
+        });
+        flushAlignCacheToDisk(cacheFile);
+
+        return { ...coreResult, cached: false };
+      }
     }
-    alignMemoryCache.set(cacheKey, {
-      key: cacheKey,
-      expiresAtMs: Date.now() + ALIGN_CACHE_TTL_MS,
-      result: coreResult,
-    });
-    flushCacheToDisk(cacheFile);
 
     return {
-      ...coreResult,
-      cached: false,
+      status: 'error',
+      action: 'unavailable',
+      reason: 'no_matching_track',
+      message: 'تعذّر ضبط الترجمة لهذا المصدر',
     };
   })();
 
@@ -1375,7 +2042,7 @@ export async function startOrAwaitResyncJob(
         status: 'error',
         action: 'unavailable',
         reason: 'audio_unreachable',
-        message: 'تعذر الوصول إلى صوت البث من المصدر الحالي، تم الإبقاء على التوقيت كما هو.',
+        message: 'تعذّر ضبط الترجمة لهذا المصدر',
       };
       jobRec.status = 'error';
       jobRec.result = errRes;

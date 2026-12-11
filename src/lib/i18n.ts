@@ -155,6 +155,10 @@ const EXACT_AR_TO_EN_MESSAGES: Record<string, string> = {
     'Subtitle file does not have enough dialogue lines to align with audio.',
   'تعذر استخراج بصمة صوتية واضحة للمحاذاة، تم الإبقاء على التوقيت كما هو.':
     'Could not extract a clear speech signature; timing left unchanged.',
+  'جاري ضبط الترجمة تلقائياً...': 'Aligning subtitles automatically...',
+  'متزامن تلقائياً · تم اختيار ترجمة متوافقة': 'Auto-synced · matched to this source',
+  'تم اختيار ترجمة متوافقة مع هذا المصدر': 'Picked a subtitle that matches this source',
+  'تعذّر ضبط الترجمة لهذا المصدر': 'Could not align subtitles for this source',
   'طلب المزامنة غير موجود أو انتهت صلاحيته.':
     'Alignment job not found or expired.',
 };
@@ -193,11 +197,11 @@ function translateArabicServerTextToEnglish(text: string): string | null {
   if (alignedResidual) {
     return `Subtitles aligned with audio (residual ±${alignedResidual[1]}s)`;
   }
-  const checkResidual = text.match(
-    /نتيجة الفحص:\s*انحراف\s*±?([\d.]+)\s*ث/
+  const autoSyncedDrift = text.match(
+    /متزامن تلقائياً\s*·\s*انحراف\s*±?([\d.]+)\s*ث/
   );
-  if (checkResidual) {
-    return `Check result: residual ±${checkResidual[1]}s — adjust calibration manually`;
+  if (autoSyncedDrift) {
+    return `Auto-synced · drift ±${autoSyncedDrift[1]}s`;
   }
   if (/Telegram API HTTP \d+/i.test(text) || /فشل الاتصال بـ Telegram/i.test(text)) {
     return 'Could not connect to Telegram Bot API. Verify Bot Token and Chat ID.';

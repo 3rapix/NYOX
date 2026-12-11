@@ -16,7 +16,7 @@ import {
   getResyncJobStatus,
   startOrAwaitResyncJob,
 } from './subtitleAligner.ts';
-import type { MediaType } from '../src/types/media.ts';
+import type { MediaType, SubtitleTrackOption } from '../src/types/media.ts';
 import {
   cleanSubtitleCueText,
   decodeSubtitleBuffer,
@@ -454,6 +454,20 @@ export function createApiApp(): express.Express {
             .slice(0, 6000)
         : undefined;
 
+      const candidateSubtitles = Array.isArray(req.body?.candidateSubtitles)
+        ? (req.body.candidateSubtitles as unknown[])
+            .filter(
+              (item): item is SubtitleTrackOption =>
+                Boolean(
+                  item &&
+                    typeof item === 'object' &&
+                    typeof (item as { id?: unknown }).id === 'string' &&
+                    typeof (item as { vttUrl?: unknown }).vttUrl === 'string'
+                )
+            )
+            .slice(0, 15)
+        : undefined;
+
       const result = await startOrAwaitResyncJob(
         {
           uid,
@@ -471,6 +485,7 @@ export function createApiApp(): express.Express {
           streamUrl,
           cueStarts,
           cueIntervals,
+          candidateSubtitles,
           allowSwitch,
           hasManualAlignment,
         },
@@ -486,13 +501,7 @@ export function createApiApp(): express.Express {
                   episodeNumber,
                   preferredLang,
                 });
-                const nextAlt =
-                  tracks.find(
-                    (t) =>
-                      t.vttUrl !== currentVttUrl &&
-                      (!currentRawUrl || t.rawUrl !== currentRawUrl)
-                  ) || null;
-                return { subtitle: nextAlt, subtitles: tracks };
+                return { subtitle: null, subtitles: tracks };
               },
             }
           : undefined

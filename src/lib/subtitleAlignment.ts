@@ -24,12 +24,11 @@ export interface StoredSubtitleAlignmentRecord {
   updatedAtMs: number;
 }
 
-export const MIN_CALIBRATION_SPAN_SEC = 600; // 10 minutes
 export const AUTO_APPLY_MAX_RESIDUAL_SEC = 0.4;
-export const AUTO_APPLY_MIN_ANCHORS = 5;
-export const SILENT_DRIFT_MIN_DELTA_SEC = 0.7;
-export const DRIFT_RECHECK_INTERVAL_MS = 60_000;
+export const AUTO_APPLY_MIN_SCORE = 0.35;
+export const AUTO_APPLY_MIN_ANCHORS = 1;
 const ALIGNMENT_STORAGE_INDEX_KEY = 'nyxo_sub_align_index_v1';
+const CHOSEN_TRACK_STORAGE_PREFIX = 'nyxo_sub_track::';
 
 export function createDefaultAlignment(): SubtitleAlignment {
   return {
@@ -277,116 +276,6 @@ export function mapMediaToCueTime(
   return Math.max(0, safeMedia * scale + offsetSec);
 }
 
-export type CalibrationStepResult =
-  | {
-      status: 'first_anchor';
-      alignment: SubtitleAlignment;
-      anchor: AlignmentAnchor;
-    }
-  | {
-      status: 'need_ten_minutes';
-      alignment: SubtitleAlignment;
-      remainingSec: number;
-    }
-  | {
-      status: 'calibrated';
-      alignment: SubtitleAlignment;
-      pointCount: number;
-    };
-
-export function recordCalibrationPoint(
-  prev: SubtitleAlignment,
-  pointInput: AlignmentAnchor,
-  minSpanSec = MIN_CALIBRATION_SPAN_SEC
-): CalibrationStepResult {
-  const point: AlignmentAnchor = {
-    cue: Number(Math.max(0, pointInput.cue).toFixed(3)),
-    media: Number(Math.max(0, pointInput.media).toFixed(3)),
-  };
-
-  const existing = normalizeAnchors(prev.source === 'manual' ? prev.anchors : []);
-
-  if (existing.length === 0) {
-    const nextAlignment: SubtitleAlignment = {
-      offsetSec: Number((point.cue - point.media * (prev.scale || 1)).toFixed(3)),
-      scale: prev.scale || 1,
-      anchors: [point],
-      source: 'manual',
-      confidence: 0.5,
-      residualSec: undefined,
-    };
-    return { status: 'first_anchor', alignment: nextAlignment, anchor: point };
-  }
-
-  if (existing.length === 1) {
-    const first = existing[0];
-    const gap = Math.abs(point.media - first.media);
-    if (gap < 5) {
-      const nextAlignment: SubtitleAlignment = {
-        ...prev,
-        offsetSec: Number((point.cue - point.media * (prev.scale || 1)).toFixed(3)),
-        anchors: [point],
-        source: 'manual',
-      };
-      return { status: 'first_anchor', alignment: nextAlignment, anchor: point };
-    }
-    if (gap < minSpanSec) {
-      return {
-        status: 'need_ten_minutes',
-        alignment: {
-          ...prev,
-          anchors: existing,
-          source: 'manual',
-        },
-        remainingSec: Math.ceil(minSpanSec - gap),
-      };
-    }
-    const merged = normalizeAnchors([first, point]);
-    const fit = fitLinearCalibration(merged);
-    const calibrated: SubtitleAlignment = {
-      offsetSec: fit.offsetSec,
-      scale: fit.scale,
-      anchors: fit.anchors,
-      source: 'manual',
-      confidence: 0.98,
-      residualSec: fit.residualSec,
-    };
-    return {
-      status: 'calibrated',
-      alignment: calibrated,
-      pointCount: calibrated.anchors.length,
-    };
-  }
-
-  // 2+ anchors already recorded: replace nearby anchor (< 15s) or add 3rd+ anchor & run OLS
-  const filtered = existing.filter((a) => Math.abs(a.media - point.media) >= 15);
-  const merged = normalizeAnchors([...filtered, point]);
-  const span =
-    merged.length >= 2 ? merged[merged.length - 1].media - merged[0].media : 0;
-  if (merged.length < 2 || span < minSpanSec) {
-    return {
-      status: 'need_ten_minutes',
-      alignment: prev,
-      remainingSec: Math.max(1, Math.ceil(minSpanSec - span)),
-    };
-  }
-
-  const fit = fitLinearCalibration(merged);
-  const calibrated: SubtitleAlignment = {
-    offsetSec: fit.offsetSec,
-    scale: fit.scale,
-    anchors: fit.anchors,
-    source: 'manual',
-    confidence: 0.99,
-    residualSec: fit.residualSec,
-  };
-  return {
-    status: 'calibrated',
-    alignment: calibrated,
-    pointCount: calibrated.anchors.length,
-  };
-}
-
 /**
  * Fine-tunes offsetSec only without wiping anchors or scale.
  */
@@ -402,20 +291,6 @@ export function editAlignmentOffsetOnly(
     anchors: prev.anchors,
     source: 'manual',
   };
-}
-
-export function formatCalibrationSummary(
-  alignment: SubtitleAlignment,
-  lang: 'ar' | 'en'
-): string {
-  const off = alignment.offsetSec;
-  const stretchPct = (alignment.scale - 1) * 100;
-  const offStr = `${off >= 0 ? '+' : ''}${off.toFixed(1)}`;
-  const pctStr = `${stretchPct < 0 ? '-' : ''}${Math.abs(stretchPct).toFixed(2)}%`;
-  if (lang === 'en') {
-    return `Calibrated: ${offStr}s · stretch ${pctStr}`;
-  }
-  return `معايرة: ${offStr} ث · تمدد ${pctStr}`;
 }
 
 export function rebaseAlignmentForTrackSwitch(
@@ -543,12 +418,73 @@ export function saveAlignmentToLocalStorage(
   }
 }
 
+export interface ChosenSubtitleTrackRecord {
+  id: string;
+  vttUrl: string;
+  rawUrl?: string;
+  updatedAtMs: number;
+}
+
+export function loadChosenSubtitleTrack(
+  mediaKey: string,
+  sourceKey: string
+): ChosenSubtitleTrackRecord | null {
+  if (typeof window === 'undefined' || !mediaKey || !sourceKey || sourceKey === 'none') {
+    return null;
+  }
+  try {
+    const raw = window.localStorage.getItem(`${CHOSEN_TRACK_STORAGE_PREFIX}${mediaKey}::${sourceKey}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ChosenSubtitleTrackRecord>;
+    if (!parsed || typeof parsed.vttUrl !== 'string' || !parsed.vttUrl) return null;
+    return {
+      id: typeof parsed.id === 'string' ? parsed.id : '',
+      vttUrl: parsed.vttUrl,
+      rawUrl: typeof parsed.rawUrl === 'string' ? parsed.rawUrl : undefined,
+      updatedAtMs: typeof parsed.updatedAtMs === 'number' ? parsed.updatedAtMs : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveChosenSubtitleTrack(
+  mediaKey: string,
+  sourceKey: string,
+  track: { id: string; vttUrl: string; rawUrl?: string }
+): void {
+  if (typeof window === 'undefined' || !mediaKey || !sourceKey || sourceKey === 'none' || !track.vttUrl) {
+    return;
+  }
+  try {
+    const payload: ChosenSubtitleTrackRecord = {
+      id: track.id,
+      vttUrl: track.vttUrl,
+      rawUrl: track.rawUrl,
+      updatedAtMs: Date.now(),
+    };
+    window.localStorage.setItem(
+      `${CHOSEN_TRACK_STORAGE_PREFIX}${mediaKey}::${sourceKey}`,
+      JSON.stringify(payload)
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export function shouldAutoApplyServerAlignment(
-  result: Pick<SubtitleAlignment, 'residualSec' | 'anchors'>,
-  existingAlignment: SubtitleAlignment
+  result: Pick<SubtitleAlignment, 'residualSec' | 'anchors'> & { score1?: number },
+  existingAlignment: SubtitleAlignment,
+  userNudgedInSession = false
 ): boolean {
-  if (existingAlignment.source === 'manual') return false;
+  if (userNudgedInSession || existingAlignment.source === 'manual') return false;
   if (!result.anchors || result.anchors.length < AUTO_APPLY_MIN_ANCHORS) return false;
+  if (
+    typeof result.score1 === 'number' &&
+    (!Number.isFinite(result.score1) || result.score1 < AUTO_APPLY_MIN_SCORE)
+  ) {
+    return false;
+  }
   if (
     typeof result.residualSec !== 'number' ||
     !Number.isFinite(result.residualSec) ||

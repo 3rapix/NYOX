@@ -28,6 +28,11 @@ import {
 import { logSilentActivity, updateCurrentWatching } from '../lib/firebase';
 import { formatPlaybackTime, normalizeVideoSource } from '../lib/formatTime';
 import { t, translateResyncMessage, type AppLang } from '../lib/i18n';
+import {
+  computeSourceKey,
+  loadChosenSubtitleTrack,
+  saveChosenSubtitleTrack,
+} from '../lib/subtitleAlignment';
 import { NyxoPlayer, type SourceErrorKind } from './NyxoPlayer';
 
 const LEGACY_BLOCKED_EMBED_RE =
@@ -606,8 +611,25 @@ export function WatchView({
     ? currentEpisode?.sourceType || 'embed'
     : 'embed';
 
+  const watchMediaKey = `${media.id}::s${streamSeasonNumber}e${streamEpisodeNumber}`;
+  const activeSourceKey = computeSourceKey(activeSourceUrl);
+  const savedChosenTrack = useMemo(
+    () => loadChosenSubtitleTrack(watchMediaKey, activeSourceKey),
+    [watchMediaKey, activeSourceKey, resyncedSubUrl, availableSubtitles.length]
+  );
+  const matchedSavedTrack = savedChosenTrack
+    ? availableSubtitles.find(
+        (s) =>
+          (savedChosenTrack.id && s.id === savedChosenTrack.id) ||
+          s.vttUrl === savedChosenTrack.vttUrl ||
+          (savedChosenTrack.rawUrl && s.rawUrl === savedChosenTrack.rawUrl)
+      )
+    : undefined;
+
   const activeSubtitleUrl =
     resyncedSubUrl ||
+    matchedSavedTrack?.vttUrl ||
+    savedChosenTrack?.vttUrl ||
     currentEpisode?.subtitleUrl ||
     availableSubtitles.find((s) => s.lang === preferredSubLang)?.vttUrl ||
     availableSubtitles[0]?.vttUrl ||
@@ -648,6 +670,7 @@ export function WatchView({
             rawUrl: matchedTrack?.rawUrl || '',
             streamUrl: activeSourceType === 'video' ? activeSourceUrl : '',
             cueIntervals: opts?.cueIntervals,
+            candidateSubtitles: availableSubtitles,
             allowSwitch: Boolean(opts?.allowSwitch),
             hasManualAlignment: Boolean(opts?.hasManualAlignment),
           }),
@@ -683,30 +706,37 @@ export function WatchView({
             data = {
               status: 'error',
               reason: 'audio_unreachable',
-              message: 'تعذر الوصول إلى صوت البث من المصدر الحالي، تم الإبقاء على التوقيت كما هو.',
+              message: 'تعذّر ضبط الترجمة لهذا المصدر',
             };
           }
         }
 
-        if (!opts?.silent && Array.isArray(data?.subtitles) && data.subtitles.length > 0) {
+        if (Array.isArray(data?.subtitles) && data.subtitles.length > 0) {
           setAvailableSubtitles(data.subtitles);
         }
+
+        const switchedTrack =
+          (data?.switchedSubtitle || data?.action === 'switched') &&
+          data?.subtitle &&
+          typeof data.subtitle.vttUrl === 'string' &&
+          data.subtitle.vttUrl
+            ? (data.subtitle as SubtitleTrackOption)
+            : null;
 
         if (data?.status === 'done' && Array.isArray(data.anchors)) {
           return {
             ok: true,
             status: 'done' as const,
             action: typeof data.action === 'string' ? data.action : 'aligned',
+            switchedSubtitle: Boolean(switchedTrack),
+            switchedTrack,
             anchors: data.anchors,
             scale: typeof data.scale === 'number' ? data.scale : 1,
             offsetSec: typeof data.offsetSec === 'number' ? data.offsetSec : 0,
             residualSec: typeof data.residualSec === 'number' ? data.residualSec : undefined,
+            score1: typeof data.score1 === 'number' ? data.score1 : undefined,
             confidence: typeof data.confidence === 'number' ? data.confidence : 0,
             cached: Boolean(data.cached),
-            proposedAlternative:
-              opts?.allowSwitch && !opts?.hasManualAlignment && data.subtitle?.vttUrl
-                ? (data.subtitle as SubtitleTrackOption)
-                : null,
             message: translateResyncMessage(
               typeof data.message === 'string' ? data.message : '',
               lang
@@ -719,14 +749,12 @@ export function WatchView({
           status: 'error' as const,
           action: typeof data?.action === 'string' ? data.action : 'unavailable',
           reason: typeof data?.reason === 'string' ? data.reason : 'audio_unreachable',
-          proposedAlternative:
-            opts?.allowSwitch && !opts?.hasManualAlignment && data?.subtitle?.vttUrl
-              ? (data.subtitle as SubtitleTrackOption)
-              : null,
+          switchedSubtitle: false,
+          switchedTrack: null,
           message: translateResyncMessage(
             typeof data?.message === 'string'
               ? data.message
-              : 'تعذر الوصول إلى صوت البث من المصدر الحالي، تم الإبقاء على التوقيت كما هو.',
+              : 'تعذّر ضبط الترجمة لهذا المصدر',
             lang
           ),
         };
@@ -737,8 +765,8 @@ export function WatchView({
           reason: 'audio_unreachable',
           message: t(
             lang,
-            'تعذر الوصول إلى صوت البث من المصدر الحالي، تم الإبقاء على التوقيت كما هو.',
-            'Could not reach stream audio from the current source; timing left unchanged.'
+            'تعذّر ضبط الترجمة لهذا المصدر',
+            'Could not align subtitles for this source'
           ),
         };
       } finally {
@@ -760,6 +788,8 @@ export function WatchView({
       preferredSubLang,
       activeSourceType,
       activeSourceUrl,
+      watchMediaKey,
+      activeSourceKey,
       lang,
     ]
   );
@@ -894,6 +924,10 @@ export function WatchView({
           preferredSubLang={preferredSubLang}
           onChangeSubLang={handleChangeSubtitleLang}
           onResyncSubtitles={handleResyncSubtitles}
+          onAutoSwitchSubtitle={(track) => {
+            saveChosenSubtitleTrack(watchMediaKey, activeSourceKey, track);
+            setResyncedSubUrl(track.vttUrl);
+          }}
           onSearchSources={handleManualSearchSources}
           onChangeSource={handleUpdateSource}
           onFailoverSource={(failedUrl) => {
