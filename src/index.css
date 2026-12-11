@@ -110,3 +110,28 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #3f3f46;
 }
+
+.nyxo-player-root:fullscreen,
+.nyxo-player-root:-webkit-full-screen {
+  width: 100vw !important;
+  width: 100dvw !important;
+  height: 100vh !important;
+  height: 100dvh !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border-radius: 0 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  background-color: #000000 !important;
+}
+
+.nyxo-player-root:fullscreen > div:first-child,
+.nyxo-player-root:-webkit-full-screen > div:first-child {
+  flex: 1 1 0% !important;
+  height: 100% !important;
+  min-height: 0 !important;
+  aspect-ratio: auto !important;
+}
+

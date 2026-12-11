@@ -89,6 +89,7 @@ export function WatchView({
   const prevSessionStatusRef = useRef(sessionStatus);
   const [activeSeasonNum, setActiveSeasonNum] = useState(initialSeasonNumber || 1);
   const [activeEpisodeNum, setActiveEpisodeNum] = useState(initialEpisodeNumber || 1);
+  const [browsingSeasonNum, setBrowsingSeasonNum] = useState(initialSeasonNumber || 1);
 
   const [isSearchingSources, setIsSearchingSources] = useState(false);
   const [needsFreshSourcesAfterReauth, setNeedsFreshSourcesAfterReauth] = useState(
@@ -121,6 +122,7 @@ export function WatchView({
   useEffect(() => {
     setActiveSeasonNum(initialSeasonNumber || 1);
     setActiveEpisodeNum(initialEpisodeNumber || 1);
+    setBrowsingSeasonNum(initialSeasonNumber || 1);
   }, [media.id, initialSeasonNumber, initialEpisodeNumber]);
 
   const effectiveSeasons = useMemo<SeasonData[]>(() => {
@@ -165,6 +167,11 @@ export function WatchView({
 
   const currentSeason =
     effectiveSeasons.find((s) => s.seasonNumber === activeSeasonNum) || effectiveSeasons[0];
+  const browsingSeason =
+    effectiveSeasons.find((s) => s.seasonNumber === browsingSeasonNum) || currentSeason;
+  const isBrowsingSubMovie = Boolean(
+    browsingSeason && browsingSeason.seasonNumber >= 100 && browsingSeason.seasonNumber < 150
+  );
   const currentEpisode: EpisodeItem | undefined =
     currentSeason?.episodes.find((e) => e.number === activeEpisodeNum) ||
     currentSeason?.episodes[0];
@@ -414,6 +421,7 @@ export function WatchView({
   const handleSelectEpisode = (seasonNum: number, ep: EpisodeItem) => {
     setActiveSeasonNum(seasonNum);
     setActiveEpisodeNum(ep.number);
+    setBrowsingSeasonNum(seasonNum);
     const keepSavedSeconds =
       media.lastWatchedSeason === seasonNum &&
       media.lastWatchedEpisode === ep.number
@@ -967,7 +975,7 @@ export function WatchView({
       )}
 
       {/* Compact Quick Episode Switcher for Series / Anime */}
-      {media.mediaType !== 'movie' && seasons.length > 0 && currentSeason && (
+      {media.mediaType !== 'movie' && seasons.length > 0 && browsingSeason && (
         <section
           aria-hidden={sessionStatus === 'expired'}
           inert={sessionStatus === 'expired'}
@@ -977,7 +985,7 @@ export function WatchView({
         >
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[color:var(--nyxo-border)] pb-3">
             <h2 className="text-xs font-bold text-[color:var(--nyxo-text)]">
-              {t(lang, 'التنقل السريع', 'Quick Switch')} ({currentSeason.title})
+              {t(lang, 'التنقل السريع', 'Quick Switch')} ({browsingSeason.title})
             </h2>
             {seasons.length > 1 && (
               <div className="flex flex-wrap items-center gap-1.5">
@@ -985,11 +993,9 @@ export function WatchView({
                   <button
                     key={s.id}
                     type="button"
-                    onClick={() => {
-                      if (s.episodes[0]) handleSelectEpisode(s.seasonNumber, s.episodes[0]);
-                    }}
+                    onClick={() => setBrowsingSeasonNum(s.seasonNumber)}
                     className={`min-h-[38px] rounded-[8px] px-2.5 py-1 text-[11px] font-semibold transition sm:min-h-[32px] ${
-                      s.seasonNumber === currentSeason.seasonNumber
+                      s.seasonNumber === browsingSeason.seasonNumber
                         ? 'bg-[color:var(--nyxo-text)] text-[color:var(--nyxo-bg)]'
                         : 'border border-[color:var(--nyxo-border)] bg-[color:var(--nyxo-bg)] text-[color:var(--nyxo-text-muted)] hover:text-[color:var(--nyxo-text)]'
                     }`}
@@ -1002,13 +1008,15 @@ export function WatchView({
           </div>
 
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 md:grid-cols-6">
-            {currentSeason.episodes.map((ep) => {
-              const isSelected = ep.number === currentEpisode?.number;
+            {browsingSeason.episodes.map((ep) => {
+              const isSelected =
+                browsingSeason.seasonNumber === currentSeason?.seasonNumber &&
+                ep.number === currentEpisode?.number;
               return (
                 <button
-                  key={`${currentSeason.id}_quick_${ep.number}`}
+                  key={`${browsingSeason.id}_quick_${ep.number}`}
                   type="button"
-                  onClick={() => handleSelectEpisode(currentSeason.seasonNumber, ep)}
+                  onClick={() => handleSelectEpisode(browsingSeason.seasonNumber, ep)}
                   className={`nyxo-ease flex min-h-[44px] items-center justify-between gap-2 rounded-[8px] border px-3 py-2 text-start transition duration-150 ${
                     isSelected
                       ? 'border-[color:var(--nyxo-accent)] bg-[color:var(--nyxo-accent)] text-[color:var(--nyxo-accent-fg)]'
@@ -1016,7 +1024,7 @@ export function WatchView({
                   }`}
                 >
                   <span className="truncate font-mono-tabular text-xs font-bold">
-                    {isSubMovie ? ep.title : `${t(lang, 'حلقة', 'Ep')} ${ep.number}`}
+                    {isBrowsingSubMovie ? ep.title : `${t(lang, 'حلقة', 'Ep')} ${ep.number}`}
                   </span>
                   {isSelected ? (
                     <Play className="h-3 w-3 shrink-0 fill-current" />
