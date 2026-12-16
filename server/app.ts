@@ -843,12 +843,16 @@ export function createApiApp(): express.Express {
       return;
     }
     const parsedRef = omitReferer ? null : parseSafeExternalHttpUrl(rawRef);
+    const omitUa =
+      req.query.ua === 'none' || /\.hakunaymatata\.com$/i.test(parsedUrl.hostname);
 
     const headers: Record<string, string> = {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
       Accept: '*/*',
     };
+    if (!omitUa) {
+      headers['User-Agent'] =
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36';
+    }
     if (!omitReferer) {
       headers.Referer = parsedRef ? parsedRef.toString() : 'https://d.myseed.tv/';
     }
@@ -955,6 +959,8 @@ export function createApiApp(): express.Express {
     }
 
     const isRezesubs = /rezesubs\.com|vidzee\.wtf/i.test(parsedUrl.hostname);
+    const useBrowserUa =
+      isRezesubs || /workers\.dev|hakunaymatata\.com/i.test(parsedUrl.hostname);
     try {
       const { response: upstream } = await fetchUpstreamWithRetry(
         parsedUrl.toString(),
@@ -964,6 +970,11 @@ export function createApiApp(): express.Express {
                 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
               Referer: 'https://player.vidzee.wtf/',
               Origin: 'https://player.vidzee.wtf',
+            }
+          : useBrowserUa
+          ? {
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
             }
           : { 'User-Agent': 'TemporaryUserAgent' },
         9000

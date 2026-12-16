@@ -22,6 +22,7 @@ const STATIC_STREAM_UPSTREAM_HOSTS = [
   'dailymotion.com',
   'dmcdn.net',
   'archive.org',
+  'hakunaymatata.com',
 ] as const;
 
 const MAX_DYNAMIC_STREAM_HOSTS = 1000;
@@ -159,12 +160,16 @@ export function isAllowedStreamUpstream(host: string, hostGrant?: string): boole
 export function buildStreamProxyUrl(
   kind: 'hls' | 'mp4',
   upstreamUrl: string,
-  refererUrl = 'none'
+  refererUrl = 'none',
+  omitUa = false
 ): string {
   const host = registerAllowedStreamUrl(upstreamUrl);
-  const base = `/api/stream/${kind}?url=${encodeURIComponent(upstreamUrl)}&ref=${
+  let base = `/api/stream/${kind}?url=${encodeURIComponent(upstreamUrl)}&ref=${
     refererUrl === 'none' ? 'none' : encodeURIComponent(refererUrl)
   }`;
+  if (omitUa) {
+    base += '&ua=none';
+  }
   if (host && !isStaticAllowedStreamHost(host)) {
     return `${base}&hg=${encodeURIComponent(signStreamHostGrant(host))}`;
   }

@@ -3,7 +3,11 @@ import { createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { gunzipSync, inflateRawSync } from 'node:zlib';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { decryptVidZeeCiphertext } from './vidzeeDecoder.ts';
-import { buildStreamProxyUrl, registerAllowedStreamUrl } from './streamAllowlist.ts';
+import {
+  buildStreamProxyUrl,
+  parseSafeExternalHttpUrl,
+  registerAllowedStreamUrl,
+} from './streamAllowlist.ts';
 import type {
   DiscoveredMediaPayload,
   EpisodeItem,
@@ -436,10 +440,16 @@ function fallbackParseIntent(
     preferredType === 'movie' || /(?:^|\s)(?:فيلم|فلم|movie|film|live\s*action)(?:\s|$)/i.test(combined);
   const yearMatch = combined.match(/\b(19\d{2}|20\d{2})\b/);
 
+  const cleanTitle = clean || rawQuery.trim();
+  const initialVariants: string[] = [];
+  if (/تاش\s*ما\s*تاش/.test(cleanTitle)) {
+    initialVariants.push(cleanTitle.replace(/تاش\s*ما\s*تاش/g, 'طاش ما طاش'));
+  }
+
   return {
-    cleanTitle: clean || rawQuery.trim(),
-    arabicTitle: clean || rawQuery.trim(),
-    searchVariants: [],
+    cleanTitle,
+    arabicTitle: cleanTitle,
+    searchVariants: initialVariants,
     isArabicOrigin: arabic,
     originalLanguage: arabic ? 'ar' : explicitAnime ? 'ja' : '',
     mediaType: preferredType
@@ -1060,7 +1070,10 @@ async function lookupTmdbSearchFallback(params: {
     : 'search/multi';
   const langParam = isAr ? '&language=ar' : '';
   const strippedTrail = trimmedQuery.replace(/\s+(?:الجزء|جزء|الموسم|موسم)?\s*\d{1,2}$/, '').trim();
-  const queryCands = Array.from(new Set([trimmedQuery, strippedTrail].filter(Boolean)));
+  const baseVariants = isAr ? buildMySeedSearchVariants(trimmedQuery, preferType, 1) : [];
+  const queryCands = Array.from(
+    new Set([trimmedQuery, strippedTrail, ...baseVariants].filter(Boolean))
+  ).slice(0, isAr ? 4 : 2);
 
   let results: any[] = [];
   let effectiveNormQuery = normalizeMatchKey(trimmedQuery);
@@ -1074,7 +1087,13 @@ async function lookupTmdbSearchFallback(params: {
       const mt = r?.media_type || (preferType === 'movie' ? 'movie' : 'tv');
       if (mt !== 'tv' && mt !== 'movie') return false;
       const title = String(r?.name || r?.title || r?.original_name || r?.original_title || '');
-      return title && !isExcludedCandidate(excludeSet, `tmdb_${r.id}`, String(r.id), title);
+      if (!title || isExcludedCandidate(excludeSet, `tmdb_${r.id}`, String(r.id), title)) {
+        return false;
+      }
+      if (isAr && hasArabicScript(title)) {
+        return computeArabicTitleOverlap(qc, title).ratio >= 0.5;
+      }
+      return true;
     });
     if (filteredList.length > 0) {
       results = filteredList;
@@ -2165,9 +2184,14 @@ function buildMySeedSearchVariants(title: string, mediaType: MediaType, seasonNu
     baseStripped.replace(/ه(\s|$)/g, 'ة$1').trim()
   );
 
-  // Common phonetic Arabic Alef difference fallback (e.g. الحلنجي <-> الحلانجي)
+  // Common phonetic Arabic spelling fallbacks
   if (/الحلنجي/.test(noHamza)) {
     rawList.push(noHamza.replace(/الحلنجي/g, 'الحلانجي'));
+  }
+  if (/تاش\s*ما\s*تاش/.test(noHamza)) {
+    rawList.push(noHamza.replace(/تاش\s*ما\s*تاش/g, 'طاش ما طاش'));
+  } else if (/طاش\s*ما\s*طاش/.test(noHamza)) {
+    rawList.push(noHamza.replace(/طاش\s*ما\s*طاش/g, 'تاش ما تاش'));
   }
 
   return Array.from(new Set(rawList.map((s) => s.trim()).filter((s) => s.length >= 2)));
@@ -2769,90 +2793,90 @@ async function lookupMySeedArabicCatalog(params: {
     .trim() || queries[0];
   const queryPart = extractExplicitArabicPartNumber(cleanPrimary);
 
-  for (const term of searchTerms.slice(0, 4)) {
-    const searches = await Promise.all(
+  // Parallelize primary search variants & modes instead of sequential round-trips
+  const primarySearchBatches = await Promise.all(
+    searchTerms.slice(0, 3).flatMap((term) =>
       modes.slice(0, 2).map(async (mode) => {
         const html = await fetchTextWithRetry(
           `${origin}/find/?word=${encodeURIComponent(term)}&type=${mode}`,
           headers,
-          5000
+          4500
         );
         return { mode, html: html || '' };
       })
-    );
+    )
+  );
 
-    for (const { mode, html } of searches) {
-      if (!html) continue;
-      for (const m of html.matchAll(
-        /<a\b([^>]+?)>/gi
-      )) {
-        const attrs = m[1] || '';
-        const hrefMatch = attrs.match(/\bhref=(["'])(.*?)\1/i)?.[2]?.trim() || '';
-        const titleAttrMatch = attrs.match(/\btitle=(["'])(.*?)\1/i)?.[2]?.trim() || '';
-        if (!hrefMatch || !titleAttrMatch) continue;
-        let rawUrl = '';
-        try {
-          const parsedUrl = new URL(hrefMatch, origin);
-          const originHost = new URL(origin).hostname;
-          if (!/myseed|arabseed|asd\./i.test(parsedUrl.hostname) && parsedUrl.hostname !== originHost) {
-            continue;
-          }
-          rawUrl = parsedUrl.toString();
-        } catch {
+  for (const { mode, html } of primarySearchBatches) {
+    if (!html) continue;
+    for (const m of html.matchAll(/<a\b([^>]+?)>/gi)) {
+      const attrs = m[1] || '';
+      const hrefMatch = attrs.match(/\bhref=(["'])(.*?)\1/i)?.[2]?.trim() || '';
+      const titleAttrMatch = attrs.match(/\btitle=(["'])(.*?)\1/i)?.[2]?.trim() || '';
+      if (!hrefMatch || !titleAttrMatch) continue;
+      let rawUrl = '';
+      try {
+        const parsedUrl = new URL(hrefMatch, origin);
+        const originHost = new URL(origin).hostname;
+        if (!/myseed|arabseed|asd\./i.test(parsedUrl.hostname) && parsedUrl.hostname !== originHost) {
           continue;
         }
-        const cardTitle = decodeHtmlEntities(titleAttrMatch).trim();
-        if (!rawUrl || !cardTitle || /\/category\/|\/tag\/|\/find\/|\/page\//i.test(rawUrl)) continue;
-        if (isExcludedCandidate(excludeSet, cardTitle, rawUrl)) continue;
-        if (/بودكاست|معكم|برنامج|اغنية/.test(cardTitle)) continue;
+        rawUrl = parsedUrl.toString();
+      } catch {
+        continue;
+      }
+      const cardTitle = decodeHtmlEntities(titleAttrMatch).trim();
+      if (!rawUrl || !cardTitle || /\/category\/|\/tag\/|\/find\/|\/page\//i.test(rawUrl)) continue;
+      if (isExcludedCandidate(excludeSet, cardTitle, rawUrl)) continue;
+      if (/بودكاست|معكم|برنامج|اغنية/.test(cardTitle)) continue;
 
-        const cardIsMovie = mode === 'movies' || /^فيلم\b/i.test(cardTitle);
-        const cardCleanTitle = cardTitle
-          .replace(/^(?:مسلسل|فيلم|فلم)\s+/i, '')
-          .replace(/\s+\d{4}(?:\s+اونلاين)?$/i, '')
-          .trim();
+      const cardIsMovie = mode === 'movies' || /^فيلم\b/i.test(cardTitle);
+      const cardCleanTitle = cardTitle
+        .replace(/^(?:مسلسل|فيلم|فلم)\s+/i, '')
+        .replace(/\s+\d{4}(?:\s+اونلاين)?$/i, '')
+        .trim();
 
-        const overlap = computeArabicTitleOverlap(cleanPrimary, cardCleanTitle);
-        if (overlap.ratio < 0.6) continue;
-        if (typeExplicit) {
-          if (preferType === 'movie' && !cardIsMovie) continue;
-          if (preferType !== 'movie' && cardIsMovie) continue;
-        }
+      const overlap = computeArabicTitleOverlap(cleanPrimary, cardCleanTitle);
+      if (overlap.ratio < 0.6) continue;
+      if (typeExplicit) {
+        if (preferType === 'movie' && !cardIsMovie) continue;
+        if (preferType !== 'movie' && cardIsMovie) continue;
+      }
 
-        const candPart = extractExplicitArabicPartNumber(cardCleanTitle);
-        // Strict sequel enforcement so "ولاد رزق 3" NEVER returns "ولاد رزق 2"!
-        if (queryPart && candPart && queryPart !== candPart) {
-          continue;
-        }
+      const candPart = extractExplicitArabicPartNumber(cardCleanTitle);
+      // Strict sequel enforcement so "ولاد رزق 3" NEVER returns "ولاد رزق 2"!
+      if (queryPart && candPart && queryPart !== candPart) {
+        continue;
+      }
 
-        let score = overlap.exact ? 110 : Math.round(overlap.ratio * 75);
-        score -= overlap.extraTokens * 10;
-        if (mode === 'series' && /\/selary\//i.test(rawUrl)) score += 20;
-        if (!typeExplicit && !cardIsMovie) score += 6;
-        if (queryPart && candPart === queryPart) score += 55;
-        else if (queryPart && !candPart) score -= 40;
-        else if (!queryPart && candPart && candPart > 1) score -= 45;
+      let score = overlap.exact ? 110 : Math.round(overlap.ratio * 75);
+      score -= overlap.extraTokens * 10;
+      if (mode === 'series' && /\/selary\//i.test(rawUrl)) score += 20;
+      if (!typeExplicit && !cardIsMovie) score += 6;
+      if (queryPart && candPart === queryPart) score += 55;
+      else if (queryPart && !candPart) score -= 40;
+      else if (!queryPart && candPart && candPart > 1) score -= 45;
 
-        if (!bestHit || score > bestHit.score) {
-          bestHit = { url: rawUrl, title: cardCleanTitle, mode, score };
-        }
+      if (!bestHit || score > bestHit.score) {
+        bestHit = { url: rawUrl, title: cardCleanTitle, mode, score };
       }
     }
-    if (bestHit && bestHit.score >= 95) break;
   }
 
   // Fallback check on &type=episodes for shows without /selary/ card in search (e.g. ب100 وش)
   if (!bestHit && (!typeExplicit || preferType !== 'movie')) {
-    for (const term of searchTerms.slice(0, 2)) {
-      const html = await fetchTextWithRetry(
-        `${origin}/find/?word=${encodeURIComponent(term)}&type=episodes`,
-        headers,
-        5000
-      );
+    const epFallbackPages = await Promise.all(
+      searchTerms.slice(0, 2).map((term) =>
+        fetchTextWithRetry(
+          `${origin}/find/?word=${encodeURIComponent(term)}&type=episodes`,
+          headers,
+          4500
+        )
+      )
+    );
+    for (const html of epFallbackPages) {
       if (!html) continue;
-      for (const m of html.matchAll(
-        /<a\b([^>]+?)>/gi
-      )) {
+      for (const m of html.matchAll(/<a\b([^>]+?)>/gi)) {
         const attrs = m[1] || '';
         const hrefMatch = attrs.match(/\bhref=(["'])(.*?)\1/i)?.[2]?.trim() || '';
         const titleAttrMatch = attrs.match(/\btitle=(["'])(.*?)\1/i)?.[2]?.trim() || '';
@@ -3050,30 +3074,34 @@ async function resolveMySeedTargetEpisodeUrl(
     return out;
   };
 
-  // 1. Direct /selary/ resolution for Arabic series/cartoons (supports multi-season switchers + any episode 1..100+)
+  // 1. Direct /selary/ resolution for Arabic series/cartoons (concurrent search variants -> fast 3-5s resolution)
   if (mediaType !== 'movie') {
-    for (const q of searchVariants.slice(0, 5)) {
-      const html = await fetchTextWithRetry(
-        `${origin}/find/?word=${encodeURIComponent(q)}&type=series`,
-        headers,
-        5000
-      );
+    const findPages = await Promise.all(
+      searchVariants.slice(0, 3).map((q) =>
+        fetchTextWithRetry(`${origin}/find/?word=${encodeURIComponent(q)}&type=series`, headers, 4500)
+      )
+    );
+    const selaryCards: Array<{ title: string; url: string }> = [];
+    const seenSelary = new Set<string>();
+    for (const html of findPages) {
       if (!html) continue;
-
-      const selaryCards: Array<{ title: string; url: string }> = [];
       for (const card of extractMatchingAnchorCards(html)) {
+        if (seenSelary.has(card.url)) continue;
         if (
           isStrictArabicWorkMatch(matchTitle, card.title, mediaType, 1) ||
           isStrictArabicWorkMatch(matchTitle, card.title, mediaType, seasonNumber) ||
           computeArabicTitleOverlap(matchTitle, card.title.replace(/^مسلسل\s+/i, '')).ratio >= 0.85
         ) {
+          seenSelary.add(card.url);
           selaryCards.push(card);
         }
       }
+    }
 
-      for (const card of selaryCards.slice(0, 2)) {
+    const selaryResolved = await Promise.all(
+      selaryCards.slice(0, 3).map(async (card): Promise<string | null> => {
         const { html: selHtml, episodes } = await fetchMySeedFullSeasonEpisodes(card.url, headers);
-        if (!selHtml) continue;
+        if (!selHtml) return null;
 
         const seasonEntries = parseMySeedSeasonEntriesFromHtml(selHtml);
         if (seasonEntries.length > 0 && seasonNumber > 0) {
@@ -3098,104 +3126,119 @@ async function resolveMySeedTargetEpisodeUrl(
           const epHit = episodes.find((e) => e.episodeNumber === episodeNumber);
           if (epHit) return epHit.url;
         }
-      }
-    }
+        return null;
+      })
+    );
+    const firstSelaryHit = selaryResolved.find(Boolean);
+    if (firstSelaryHit) return firstSelaryHit;
 
-    // 1b. Direct /selary/ slug fallback when /find/ misses short words (e.g. "إش إش")
+    // 1b. Direct /selary/ slug fallback concurrently when /find/ misses short words (e.g. "إش إش")
     const slugCands = buildDirectMySeedSlugCandidates(origin, [matchTitle, ...searchVariants], mediaType, true);
-    for (const cand of slugCands.slice(0, 4)) {
-      const { html: selHtml, episodes } = await fetchMySeedFullSeasonEpisodes(cand.url, headers);
-      if (!selHtml || episodes.length === 0) continue;
-      const seasonEntries = parseMySeedSeasonEntriesFromHtml(selHtml);
-      if (seasonEntries.length > 0 && seasonNumber > 0) {
-        const targetSeason = seasonEntries.find((s) => s.seasonNumber === seasonNumber);
-        if (targetSeason && decodeURI(targetSeason.url).replace(/\/+$/, '') !== decodeURI(cand.url).replace(/\/+$/, '')) {
-          const targetRes = await fetchMySeedFullSeasonEpisodes(targetSeason.url, headers);
-          const epHit = targetRes.episodes.find((e) => e.episodeNumber === episodeNumber);
-          if (epHit) return epHit.url;
-        }
-      }
-      const epHit = episodes.find((e) => e.episodeNumber === episodeNumber);
-      if (epHit) return epHit.url;
-    }
-  }
-
-  // 2. Direct Movie search (&type=movies) and Episode search (&type=episodes) fallback (rescues e.g. ب100 وش & movies)
-  const fallbackModes = mediaType === 'movie' ? ['movies', ''] : ['episodes', ''];
-  for (const mode of fallbackModes) {
-    for (const q of searchVariants.slice(0, 4)) {
-      const searchUrl = mode
-        ? `${origin}/find/?word=${encodeURIComponent(q)}&type=${mode}`
-        : `${origin}/find/?word=${encodeURIComponent(q)}`;
-      const searchHtml = await fetchTextWithRetry(searchUrl, headers, 5000);
-      if (!searchHtml) continue;
-
-      const cards = extractMatchingAnchorCards(searchHtml);
-
-      const strictCards = cards.filter((c) =>
-        isStrictArabicWorkMatch(matchTitle, c.title, mediaType, seasonNumber)
-      );
-      if (strictCards.length === 0) continue;
-
-      if (mediaType === 'movie') {
-        return strictCards[0].url;
-      }
-
-      const directEpHit = strictCards.find((c) =>
-        matchesEpisodeNumber(normalizeArabicText(c.title), episodeNumber)
-      );
-      if (directEpHit) return directEpHit.url;
-
-      // Inspect top matching episode page for either fellow episode links OR a parent /selary/ link!
-      const epHtml = await fetchTextWithRetry(strictCards[0].url, headers, 5500);
-      if (!epHtml) continue;
-
-      const parentSelary = epHtml.match(/href="(https?:\/\/[^"]+?\/selary\/[^"]+)"/i)?.[1];
-      if (parentSelary) {
-        try {
-          const pHost = new URL(parentSelary, origin).hostname;
-          if (/myseed|arabseed|asd\./i.test(pHost) || pHost === originHost) {
-            const selData = await fetchMySeedFullSeasonEpisodes(parentSelary, headers);
-            const epHit = selData.episodes.find((e) => e.episodeNumber === episodeNumber);
+    const slugResolved = await Promise.all(
+      slugCands.slice(0, 4).map(async (cand): Promise<string | null> => {
+        const { html: selHtml, episodes } = await fetchMySeedFullSeasonEpisodes(cand.url, headers);
+        if (!selHtml || episodes.length === 0) return null;
+        const seasonEntries = parseMySeedSeasonEntriesFromHtml(selHtml);
+        if (seasonEntries.length > 0 && seasonNumber > 0) {
+          const targetSeason = seasonEntries.find((s) => s.seasonNumber === seasonNumber);
+          if (targetSeason && decodeURI(targetSeason.url).replace(/\/+$/, '') !== decodeURI(cand.url).replace(/\/+$/, '')) {
+            const targetRes = await fetchMySeedFullSeasonEpisodes(targetSeason.url, headers);
+            const epHit = targetRes.episodes.find((e) => e.episodeNumber === episodeNumber);
             if (epHit) return epHit.url;
           }
-        } catch {
-          // ignore invalid parent selary url
+        }
+        const epHit = episodes.find((e) => e.episodeNumber === episodeNumber);
+        return epHit ? epHit.url : null;
+      })
+    );
+    const firstSlugHit = slugResolved.find(Boolean);
+    if (firstSlugHit) return firstSlugHit;
+  }
+
+  // 2. Direct Movie search (&type=movies) and Episode search (&type=episodes) fallback concurrently
+  const fallbackModes = mediaType === 'movie' ? ['movies', ''] : ['episodes', ''];
+  for (const mode of fallbackModes) {
+    const modeHtmls = await Promise.all(
+      searchVariants.slice(0, 3).map((q) => {
+        const searchUrl = mode
+          ? `${origin}/find/?word=${encodeURIComponent(q)}&type=${mode}`
+          : `${origin}/find/?word=${encodeURIComponent(q)}`;
+        return fetchTextWithRetry(searchUrl, headers, 4500);
+      })
+    );
+
+    const strictCards: Array<{ title: string; url: string }> = [];
+    const seenFallback = new Set<string>();
+    for (const searchHtml of modeHtmls) {
+      if (!searchHtml) continue;
+      for (const c of extractMatchingAnchorCards(searchHtml)) {
+        if (seenFallback.has(c.url)) continue;
+        if (isStrictArabicWorkMatch(matchTitle, c.title, mediaType, seasonNumber)) {
+          seenFallback.add(c.url);
+          strictCards.push(c);
         }
       }
+    }
+    if (strictCards.length === 0) continue;
 
-      const epLinks = Array.from(epHtml.matchAll(/href="(https?:\/\/[^"]+?\/[^"]+)"/gi))
-        .filter((m) => {
-          try {
-            const h = new URL(m[1]).hostname;
-            return /myseed|arabseed|asd\./i.test(h) || h === originHost;
-          } catch {
-            return false;
-          }
-        })
-        .map((m) => {
-          try {
-            return decodeURI(m[1]);
-          } catch {
-            return '';
-          }
-        })
-        .filter(Boolean);
-      const matchedEpHref = epLinks.find((href) => {
-        if (/\/watch\/|\/download\/|\/selary\/|\/category\//i.test(href)) return false;
-        const decodedNorm = normalizeArabicText(href);
-        if (
-          !/(?:الحلقه|حلقه)/.test(decodedNorm) ||
-          !new RegExp(`(?:الحلقه|حلقه)\\s*0?${episodeNumber}(?:\\D|$)`).test(decodedNorm)
-        ) {
+    if (mediaType === 'movie') {
+      return strictCards[0].url;
+    }
+
+    const directEpHit = strictCards.find((c) =>
+      matchesEpisodeNumber(normalizeArabicText(c.title), episodeNumber)
+    );
+    if (directEpHit) return directEpHit.url;
+
+    // Inspect top matching episode page for fellow episode links OR parent /selary/ link
+    const epHtml = await fetchTextWithRetry(strictCards[0].url, headers, 4500);
+    if (!epHtml) continue;
+
+    const parentSelary = epHtml.match(/href="(https?:\/\/[^"]+?\/selary\/[^"]+)"/i)?.[1];
+    if (parentSelary) {
+      try {
+        const pHost = new URL(parentSelary, origin).hostname;
+        if (/myseed|arabseed|asd\./i.test(pHost) || pHost === originHost) {
+          const selData = await fetchMySeedFullSeasonEpisodes(parentSelary, headers);
+          const epHit = selData.episodes.find((e) => e.episodeNumber === episodeNumber);
+          if (epHit) return epHit.url;
+        }
+      } catch {
+        // ignore invalid parent selary url
+      }
+    }
+
+    const epLinks = Array.from(epHtml.matchAll(/href="(https?:\/\/[^"]+?\/[^"]+)"/gi))
+      .filter((m) => {
+        try {
+          const h = new URL(m[1]).hostname;
+          return /myseed|arabseed|asd\./i.test(h) || h === originHost;
+        } catch {
           return false;
         }
-        const slugTitle = href.replace(/^https?:\/\/[^/]+\//i, '').replace(/-/g, ' ');
-        return isStrictArabicWorkMatch(matchTitle, slugTitle, mediaType, seasonNumber);
-      });
-      if (matchedEpHref) {
-        return encodeURI(matchedEpHref);
+      })
+      .map((m) => {
+        try {
+          return decodeURI(m[1]);
+        } catch {
+          return '';
+        }
+      })
+      .filter(Boolean);
+    const matchedEpHref = epLinks.find((href) => {
+      if (/\/watch\/|\/download\/|\/selary\/|\/category\//i.test(href)) return false;
+      const decodedNorm = normalizeArabicText(href);
+      if (
+        !/(?:الحلقه|حلقه)/.test(decodedNorm) ||
+        !new RegExp(`(?:الحلقه|حلقه)\\s*0?${episodeNumber}(?:\\D|$)`).test(decodedNorm)
+      ) {
+        return false;
       }
+      const slugTitle = href.replace(/^https?:\/\/[^/]+\//i, '').replace(/-/g, ' ');
+      return isStrictArabicWorkMatch(matchTitle, slugTitle, mediaType, seasonNumber);
+    });
+    if (matchedEpHref) {
+      return encodeURI(matchedEpHref);
     }
   }
 
@@ -3453,7 +3496,12 @@ async function fetchMySeedArabicDirectStreams(params: {
 
   // If 1080/720 yielded no actionable extractors, try 480p as well
   const hasAnyExtractable = serverEntries.some(
-    (e) => e.url && (/\/vids\.php\?/i.test(e.url) || /byse/i.test(e.url) || /ok\.ru\/videoembed/i.test(e.url))
+    (e) =>
+      e.url &&
+      (/\/vids\.php\?/i.test(e.url) ||
+        /byse/i.test(e.url) ||
+        /ok\.ru\/videoembed/i.test(e.url) ||
+        /dailymotion\.com\/embed\/video\//i.test(e.url))
   );
   if (!hasAnyExtractable) {
     const entries480 = await Promise.all(
@@ -3648,6 +3696,36 @@ async function fetchMySeedArabicDirectStreams(params: {
             results.push(s);
           }
         }
+      })()
+    );
+  }
+
+  // Extract Dailymotion direct HLS embeds from MySeed player tabs
+  const dmVideoIds = Array.from(
+    new Set(
+      serverEntries
+        .map((e) => e.url?.match(/dailymotion\.com\/embed\/video\/([a-z0-9]+)/i)?.[1] || '')
+        .filter(Boolean)
+    )
+  );
+  for (const dmId of dmVideoIds.slice(0, 2)) {
+    probeTasks.push(
+      (async () => {
+        const t0 = Date.now();
+        const dm = await resolveDailymotionHlsUrl(dmId);
+        if (!dm || seenUrls.has(dm.hlsUrl)) return;
+        seenUrls.add(dm.hlsUrl);
+        results.push({
+          title: `المصدر العربي · ${dm.qualityLabel}`,
+          url: buildStreamProxyUrl('hls', dm.hlsUrl, 'https://www.dailymotion.com/'),
+          sourceType: 'video',
+          subtitleLabel,
+          providerName: 'NYXO Arabic HLS',
+          isBackup: false,
+          supportsSubtitles: false,
+          latencyMs: Math.max(1, Date.now() - t0),
+          resolutionScore: dm.height,
+        });
       })()
     );
   }
@@ -4890,6 +4968,12 @@ async function _discoverMediaImpl(
   let tmdbArabicSynopsis = '';
   let tmdbArabicYear = 0;
 
+  const mySeedIsStubOrEmpty =
+    !mySeedArabic ||
+    (mySeedArabic.mediaType !== 'movie' &&
+      mySeedArabic.seasons.length <= 1 &&
+      (mySeedArabic.seasons[0]?.episodes?.length || 0) <= 1);
+
   // Authoritative check for Arabic-script searches of FOREIGN works (e.g. "لعبة الحبار" -> Korean Squid Game, "ديكستر" -> English Dexter)
   // AND TMDB fallback for Arabic series missing season metadata on MySeed/Wikipedia (e.g. "شباب البومب 13")
   if (isArabicWork && effectiveImdbId && !mySeedArabic) {
@@ -4911,13 +4995,13 @@ async function _discoverMediaImpl(
     }
   } else if (
     isArabicWork &&
-    !mySeedArabic &&
+    mySeedIsStubOrEmpty &&
     (!wikiArabic || !effectiveTmdbId || (!wikiArabic.seasonsCount && intent.mediaType !== 'movie'))
   ) {
     const tmdbArHit = await lookupTmdbSearchFallback({
       query: searchCandidates[0],
-      preferType: wikiArabic?.detectedType || intent.mediaType,
-      typeExplicit: Boolean(intent.typeExplicit || wikiArabic?.detectedType),
+      preferType: wikiArabic?.detectedType || elCinemaArabic?.mediaType || intent.mediaType,
+      typeExplicit: Boolean(intent.typeExplicit || wikiArabic?.detectedType || elCinemaArabic?.mediaType),
       excludeSet,
       yearEstimate: intent.yearEstimate,
       allowArabicQuery: true,
@@ -4928,7 +5012,7 @@ async function _discoverMediaImpl(
       tmdbArabicPoster = tmdbArHit.posterUrl;
       tmdbArabicSynopsis = tmdbArHit.synopsis;
       tmdbArabicYear = tmdbArHit.year;
-      if (tmdbArHit.originalLanguage && tmdbArHit.originalLanguage !== 'ar') {
+      if (tmdbArHit.originalLanguage && tmdbArHit.originalLanguage !== 'ar' && !mySeedArabic && !elCinemaArabic) {
         isArabicWork = false;
         subtitleLabel = intent.wantsArabicSubtitles ? 'مترجم للعربية' : 'النسخة الأصلية';
         tmdbForeignOrigLang = tmdbArHit.originalLanguage;
@@ -5244,7 +5328,16 @@ async function _discoverMediaImpl(
         ],
       },
     ];
-  } else if (isArabicWork && mySeedArabic && mySeedArabic.seasons.length > 0) {
+  } else if (
+    isArabicWork &&
+    mySeedArabic &&
+    mySeedArabic.seasons.length > 0 &&
+    !(
+      mySeedArabic.seasons.length === 1 &&
+      mySeedArabic.seasons[0].episodes.length <= 1 &&
+      effectiveTmdbId
+    )
+  ) {
     // Use real Arabic season & episode structure from MySeed / ArabSeed (never set ep.imdbId so WatchView passes Arabic series title cleanly)
     const fallbackEpCount =
       elCinemaArabic?.episodesCount ||
@@ -5254,14 +5347,16 @@ async function _discoverMediaImpl(
       30;
     allSeasons = mySeedArabic.seasons.map((msSeason, sIdx) => {
       const epList = msSeason.episodes;
+      const isBrokenSingleStub =
+        mySeedArabic.seasons.length === 1 && epList.length <= 1 && fallbackEpCount > 1;
       const count =
-        epList.length > 0
+        !isBrokenSingleStub && epList.length > 0
           ? epList.length
           : sIdx === 0
           ? fallbackEpCount
           : Math.min(30, fallbackEpCount);
       const episodes: EpisodeItem[] = Array.from({ length: count }, (_, eIdx) => {
-        const epNum = epList[eIdx]?.episodeNumber || eIdx + 1;
+        const epNum = !isBrokenSingleStub && epList[eIdx]?.episodeNumber ? epList[eIdx].episodeNumber : eIdx + 1;
         return {
           number: epNum,
           title: `${displayTitle} - الحلقة ${epNum}`,
@@ -5735,7 +5830,11 @@ async function _fetchRemainingSeasonsImpl(params: {
   const { title, mediaType, imdbId, existingSeasonNumbers, subtitleLanguage, includeExisting } = params;
 
   // Handle multi-season Arabic series via MySeed catalog before falling back to Cinemeta/TVMaze
-  if (hasArabicScript(title) || (subtitleLanguage.includes('عربي') && !subtitleLanguage.includes('مترجم'))) {
+  const explicitArabicOrig =
+    /النسخة الأصلية\s*\(\s*عربي\s*\)|عربي\s*أصلي|Original\s*\(\s*Arabic\s*\)/i.test(
+      subtitleLanguage || ''
+    );
+  if (explicitArabicOrig || (!imdbId && !params.tmdbId && hasArabicScript(title))) {
     const ms = await lookupMySeedArabicCatalog({
       queries: [title],
       preferType: mediaType,
@@ -5846,18 +5945,53 @@ const ISO_LANG_MAP: Record<string, string> = {
   ru: 'ru', rus: 'ru', russian: 'ru',
   tr: 'tr', tur: 'tr', turkish: 'tr',
   ko: 'ko', kor: 'ko', korean: 'ko',
-  zh: 'zh', zho: 'zh', chi: 'zh', chinese: 'zh', mandarin: 'zh',
+  zh: 'zh', zho: 'zh', chi: 'zh', chinese: 'zh', mandarin: 'zh', yue: 'zh', cantonese: 'zh',
   pl: 'pl', pol: 'pl', polish: 'pl',
   th: 'th', tha: 'th', thai: 'th',
   id: 'id', ind: 'id', indonesian: 'id',
   vi: 'vi', vie: 'vi', vietnamese: 'vi',
   uk: 'uk', ukr: 'uk', ukrainian: 'uk',
   nl: 'nl', nld: 'nl', dut: 'nl', dutch: 'nl',
+  sv: 'sv', swe: 'sv', swedish: 'sv',
+  da: 'da', dan: 'da', danish: 'da',
+  no: 'no', nor: 'no', nob: 'no', nno: 'no', norwegian: 'no',
+  fi: 'fi', fin: 'fi', finnish: 'fi',
+  is: 'is', isl: 'is', ice: 'is', icelandic: 'is',
+  el: 'el', ell: 'el', gre: 'el', greek: 'el',
+  ro: 'ro', ron: 'ro', rum: 'ro', romanian: 'ro',
+  cs: 'cs', ces: 'cs', cze: 'cs', czech: 'cs',
+  hu: 'hu', hun: 'hu', hungarian: 'hu',
+  bg: 'bg', bul: 'bg', bulgarian: 'bg',
+  sr: 'sr', srp: 'sr', serbian: 'sr',
+  hr: 'hr', hrv: 'hr', croatian: 'hr',
+  sk: 'sk', slk: 'sk', slo: 'sk', slovak: 'sk',
+  sl: 'sl', slv: 'sl', slovenian: 'sl',
+  tl: 'tl', fil: 'tl', tgl: 'tl', filipino: 'tl', tagalog: 'tl',
+  ms: 'ms', msa: 'ms', may: 'ms', zsm: 'ms', malay: 'ms',
+  fa: 'fa', fas: 'fa', per: 'fa', persian: 'fa', farsi: 'fa',
+  he: 'he', heb: 'he', iw: 'he', hebrew: 'he',
+  ka: 'ka', kat: 'ka', geo: 'ka', georgian: 'ka',
+  az: 'az', aze: 'az', azerbaijani: 'az',
+  kk: 'kk', kaz: 'kk', kazakh: 'kk',
+  uz: 'uz', uzb: 'uz', uzbek: 'uz',
+  et: 'et', est: 'et', estonian: 'et',
+  lv: 'lv', lav: 'lv', latvian: 'lv',
+  lt: 'lt', lit: 'lt', lithuanian: 'lt',
+  ca: 'ca', cat: 'ca', catalan: 'ca',
+  af: 'af', afr: 'af', afrikaans: 'af',
+  sw: 'sw', swa: 'sw', swahili: 'sw',
+  km: 'km', khm: 'km', khmer: 'km',
+  lo: 'lo', lao: 'lo',
+  my: 'my', mya: 'my', bur: 'my', burmese: 'my',
+  ne: 'ne', nep: 'ne', nepali: 'ne',
+  si: 'si', sin: 'si', sinhala: 'si',
+  am: 'am', amh: 'am', amharic: 'am',
 };
 
 const BLOCKED_DUB_LANGS = new Set([
   'hi', 'ta', 'te', 'ml', 'kn', 'bn', 'mr', 'pa', 'gu', 'ur',
   'es', 'fr', 'de', 'it', 'pt', 'ru', 'tr', 'pl', 'th', 'id', 'vi', 'uk', 'nl',
+  'sv', 'da', 'no', 'fi', 'el', 'ro', 'cs', 'hu', 'bg', 'tl', 'ms', 'fa', 'he',
 ]);
 
 function normalizeIsoLangCode(raw: string | undefined | null): string {
@@ -5873,26 +6007,61 @@ async function resolveExpectedOriginalLanguage(params: {
   explicitLang?: string;
   mediaType: MediaType;
   imdbId: string;
+  tmdbId?: string;
 }): Promise<string> {
-  const { explicitLang, mediaType, imdbId } = params;
+  const { explicitLang, mediaType, imdbId, tmdbId = '' } = params;
   if (explicitLang) {
     const norm = normalizeIsoLangCode(explicitLang);
     if (norm !== 'und') return norm;
   }
   if (mediaType === 'anime') return 'ja';
-  if (imdbId && imdbId.startsWith('tt')) {
-    const cached = origLangCache.get(imdbId);
+
+  const cleanImdb = imdbId.trim();
+  const cleanTmdb = tmdbId.trim();
+  const cacheKey = cleanImdb.startsWith('tt')
+    ? cleanImdb
+    : cleanTmdb
+    ? `tmdb:${mediaType === 'movie' ? 'movie' : 'tv'}:${cleanTmdb}`
+    : '';
+  if (cacheKey) {
+    const cached = origLangCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       return cached.lang;
     }
-    const meta = await lookupCinemetaMeta(imdbId, mediaType === 'movie');
-    const rawLang = String(meta?.language || '');
-    const norm = normalizeIsoLangCode(rawLang);
-    const resolved = norm !== 'und' ? norm : '';
-    origLangCache.set(imdbId, { lang: resolved, expiresAt: Date.now() + 10 * 60_000 });
-    return resolved;
   }
-  return '';
+
+  let resolved = '';
+  if (cleanImdb.startsWith('tt')) {
+    const meta = await lookupCinemetaMeta(cleanImdb, mediaType === 'movie');
+    const cmNorm = normalizeIsoLangCode(String(meta?.language || ''));
+    if (cmNorm !== 'und') resolved = cmNorm;
+
+    if (!resolved) {
+      const tmdbFind = await lookupTmdbFindDetails(cleanImdb, mediaType);
+      const tfNorm = normalizeIsoLangCode(tmdbFind?.originalLanguage);
+      if (tfNorm !== 'und') resolved = tfNorm;
+    }
+  }
+
+  if (!resolved && cleanTmdb && /^\d+$/.test(cleanTmdb)) {
+    const ep = mediaType === 'movie' ? 'movie' : 'tv';
+    const data = await fetchJsonSafe(
+      `https://api.themoviedb.org/3/${ep}/${encodeURIComponent(cleanTmdb)}?api_key=${encodeURIComponent(TMDB_API_KEY)}`,
+      3200
+    );
+    const tdNorm = normalizeIsoLangCode(String(data?.original_language || ''));
+    if (tdNorm !== 'und') resolved = tdNorm;
+  }
+
+  if (cacheKey) {
+    setBoundedMap(
+      origLangCache,
+      cacheKey,
+      { lang: resolved, expiresAt: Date.now() + (resolved ? 30 : 5) * 60_000 },
+      500
+    );
+  }
+  return resolved;
 }
 
 function stripSpoofedImageHeaderForProbe(buf: Buffer): Buffer {
@@ -5938,10 +6107,11 @@ function probeBufferAudioAndVideo(buf: Buffer): {
   audioLangs: string[];
   videoWidth: number;
   videoHeight: number;
+  videoCodec: string;
   durationSeconds: number;
 } {
   if (buf.length < 256) {
-    return { audioLangs: [], videoWidth: 0, videoHeight: 0, durationSeconds: 0 };
+    return { audioLangs: [], videoWidth: 0, videoHeight: 0, videoCodec: '', durationSeconds: 0 };
   }
   try {
     const cleaned = stripSpoofedImageHeaderForProbe(buf);
@@ -5951,25 +6121,27 @@ function probeBufferAudioAndVideo(buf: Buffer): {
       { input: cleaned, timeout: 3500 }
     );
     if (out.status !== 0 || !out.stdout?.length) {
-      return { audioLangs: [], videoWidth: 0, videoHeight: 0, durationSeconds: 0 };
+      return { audioLangs: [], videoWidth: 0, videoHeight: 0, videoCodec: '', durationSeconds: 0 };
     }
     const parsed = JSON.parse(out.stdout.toString('utf8'));
     const streams: any[] = Array.isArray(parsed?.streams) ? parsed.streams : [];
     const audioLangs: string[] = [];
     let videoWidth = 0;
     let videoHeight = 0;
+    let videoCodec = '';
     for (const s of streams) {
       if (s?.codec_type === 'audio') {
         audioLangs.push(normalizeIsoLangCode(s?.tags?.language));
       } else if (s?.codec_type === 'video' && !videoHeight) {
         videoWidth = Number(s?.width) || 0;
         videoHeight = Number(s?.height) || 0;
+        videoCodec = String(s?.codec_name || '').toLowerCase();
       }
     }
     const durationSeconds = Number(parsed?.format?.duration) || 0;
-    return { audioLangs, videoWidth, videoHeight, durationSeconds };
+    return { audioLangs, videoWidth, videoHeight, videoCodec, durationSeconds };
   } catch {
-    return { audioLangs: [], videoWidth: 0, videoHeight: 0, durationSeconds: 0 };
+    return { audioLangs: [], videoWidth: 0, videoHeight: 0, videoCodec: '', durationSeconds: 0 };
   }
 }
 
@@ -6215,7 +6387,19 @@ async function verifyDirectM3u8Stream(
 
     const segRawBuf = Buffer.from(await segRes.arrayBuffer());
     const cleanedSeg = stripSpoofedImageHeaderForProbe(segRawBuf);
-    if (!hasValidVideoSegmentMagic(cleanedSeg)) {
+    const keyMatch = subPlaylistText.match(/#EXT-X-KEY:[^\r\n]*METHOD=AES-128[^\r\n]*URI=(["'])([^"']+)\1/i);
+    if (keyMatch) {
+      try {
+        const absKeyUrl = new URL(keyMatch[2], subPlaylistBase).toString();
+        registerAllowedStreamUrl(absKeyUrl);
+      } catch {
+        // ignore invalid key URL
+      }
+      const headSample = segRawBuf.subarray(0, 64).toString('utf8');
+      if (segRawBuf.length < 1024 || /^(?:\s*<|\s*\{|invalid|error|not found)/i.test(headSample)) {
+        return null;
+      }
+    } else if (!hasValidVideoSegmentMagic(cleanedSeg)) {
       return null;
     }
     probeChunks.push(cleanedSeg);
@@ -6223,6 +6407,9 @@ async function verifyDirectM3u8Stream(
     const info = probeBufferAudioAndVideo(Buffer.concat(probeChunks));
     if (info.audioLangs.length > 0) {
       probedAudioLangs = info.audioLangs;
+    }
+    if (info.videoCodec === 'hevc' || info.videoCodec === 'h265' || info.videoCodec === 'av1') {
+      isHevcOnly = true;
     }
     if (info.videoHeight > 0 && resolutionScore <= 720) {
       resolutionScore = info.videoHeight;
@@ -6249,6 +6436,113 @@ async function verifyDirectM3u8Stream(
       resolutionScore,
       langScore: langEval.langScore,
       isHevcOnly,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function verifyDirectMp4Stream(params: {
+  rawUrl: string;
+  label: string;
+  refererUrl: string;
+  omitUa?: boolean;
+  expectedOrigLang: string;
+  mediaType: MediaType;
+  codecHint?: string;
+}): Promise<{
+  cleanUrl: string;
+  qualityLabel: string;
+  latencyMs: number;
+  resolutionScore: number;
+  langScore: number;
+  isHevcOnly: boolean;
+  omitUa: boolean;
+  referer: string;
+} | null> {
+  const cleanUrl = params.rawUrl.split('#')[0].trim();
+  if (!cleanUrl.startsWith('http')) return null;
+
+  const ua =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36';
+  let omitUa = Boolean(params.omitUa || /\.hakunaymatata\.com/i.test(cleanUrl));
+  let effectiveReferer = params.refererUrl || 'none';
+  if (omitUa) effectiveReferer = 'none';
+
+  const t0 = Date.now();
+  try {
+    const attemptFetch = async (useNoUa: boolean, refVal: string) => {
+      const hdrs: Record<string, string> = { Accept: '*/*', Range: 'bytes=0-262143' };
+      if (!useNoUa) hdrs['User-Agent'] = ua;
+      if (refVal && refVal !== 'none') hdrs.Referer = refVal;
+      return fetch(cleanUrl, { signal: AbortSignal.timeout(5000), headers: hdrs }).catch(() => null);
+    };
+
+    let res = await attemptFetch(omitUa, effectiveReferer);
+    if (res && (res.status === 428 || res.status === 429 || res.status === 403) && (!omitUa || effectiveReferer !== 'none')) {
+      omitUa = true;
+      effectiveReferer = 'none';
+      res = await attemptFetch(true, 'none');
+    }
+    if (!res || (!res.ok && res.status !== 206) || !res.body) return null;
+
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('text/html') || ct.startsWith('image/')) return null;
+
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    while (totalBytes < 262144) {
+      const { value, done } = await reader.read();
+      if (done || !value) break;
+      chunks.push(value);
+      totalBytes += value.length;
+    }
+    reader.cancel().catch(() => undefined);
+    const buf = Buffer.concat(chunks);
+    if (buf.length < 4096) return null;
+
+    const box = buf.subarray(4, 8).toString('ascii');
+    if (box !== 'ftyp' && box !== 'moov' && box !== 'mdat' && !ct.startsWith('video/')) {
+      return null;
+    }
+
+    const probe = probeBufferAudioAndVideo(buf);
+    if (probe.durationSeconds > 0 && isDurationMismatchedForEpisode(params.mediaType, probe.durationSeconds)) {
+      return null;
+    }
+    const langEval = evaluateStreamLanguage(probe.audioLangs, params.expectedOrigLang);
+    if (!langEval.allowed) return null;
+
+    registerAllowedStreamUrl(cleanUrl);
+
+    const parsedLabelRes = parseInt(params.label.replace(/\D/g, ''), 10) || 0;
+    const height = probe.videoHeight || (parsedLabelRes >= 360 ? parsedLabelRes : 720);
+    const qualityLabel =
+      height >= 2160
+        ? '4K'
+        : height >= 1080
+        ? '1080p'
+        : height >= 720
+        ? '720p'
+        : height >= 480
+        ? '480p'
+        : `${height}p`;
+    const codecHintLower = String(params.codecHint || '').toLowerCase();
+    const isHevcOnly =
+      /hevc|h265|hev1|hvc1|av01/.test(codecHintLower) ||
+      /hevc|h265|av1/.test(probe.videoCodec) ||
+      /\/h265\//i.test(cleanUrl);
+
+    return {
+      cleanUrl,
+      qualityLabel,
+      latencyMs: Math.max(1, Date.now() - t0),
+      resolutionScore: height,
+      langScore: langEval.langScore,
+      isHevcOnly,
+      omitUa,
+      referer: effectiveReferer,
     };
   } catch {
     return null;
@@ -6639,6 +6933,106 @@ function decryptVidNestPayload(json: any, secret = DEFAULT_VIDNEST_CONFIG.secret
   return null;
 }
 
+const vidnestSubtitlesCache = new Map<string, { tracks: any[]; expiresAt: number }>();
+
+function extractVidNestSubtitleTracks(dec: any): any[] {
+  const tracks: any[] = [];
+  if (Array.isArray(dec?.subtitles)) {
+    for (const s of dec.subtitles) {
+      const u = typeof s?.url === 'string' ? s.url.trim() : '';
+      const lang = String(s?.lang || s?.label || '').trim();
+      if (u.startsWith('http') && lang) {
+        tracks.push({
+          id: `vn_fx_${tracks.length}`,
+          url: u,
+          fileName: `Stream Sync (${lang})`,
+          sourceName: 'Stream Sync',
+          lang,
+        });
+      }
+    }
+  }
+  const captions = dec?.data?.stream?.captions;
+  if (Array.isArray(captions)) {
+    for (const c of captions) {
+      const u = typeof c?.url === 'string' ? c.url.trim() : '';
+      const lang = String(c?.language || c?.lanName || c?.lan || '').trim();
+      if (u.startsWith('http') && lang) {
+        tracks.push({
+          id: `vn_vl_${c.id || tracks.length}`,
+          url: u,
+          fileName: `Stream Official (${lang})`,
+          sourceName: 'Official Captions',
+          lang,
+        });
+      }
+    }
+  }
+  return tracks;
+}
+
+function storeVidNestSubtitles(
+  key: string,
+  dec: any
+): void {
+  const incoming = extractVidNestSubtitleTracks(dec);
+  if (incoming.length === 0) return;
+  const existing = vidnestSubtitlesCache.get(key);
+  const merged = [...(existing && existing.expiresAt > Date.now() ? existing.tracks : []), ...incoming];
+  const seen = new Set<string>();
+  const unique = merged.filter((t) => {
+    if (seen.has(t.url)) return false;
+    seen.add(t.url);
+    return true;
+  });
+  setBoundedMap(vidnestSubtitlesCache, key, { tracks: unique, expiresAt: Date.now() + 15 * 60_000 }, 250);
+}
+
+async function getVidNestSubtitlesFallback(params: {
+  tmdbId: string;
+  mediaType: MediaType;
+  seasonNumber: number;
+  episodeNumber: number;
+  preferredLang: string;
+}): Promise<any[]> {
+  const { tmdbId, mediaType, seasonNumber, episodeNumber, preferredLang } = params;
+  if (!tmdbId || !/^\d+$/.test(tmdbId)) return [];
+  const subKey = `${tmdbId}:${mediaType === 'movie' ? 'movie' : 'tv'}:${seasonNumber}:${episodeNumber}`;
+  let cached = vidnestSubtitlesCache.get(subKey);
+  if (!cached || cached.expiresAt <= Date.now()) {
+    const cfg = await getVidNestRuntimeConfig();
+    const ua =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36';
+    const hdrs = { Referer: 'https://vidnest.fun/', Origin: 'https://vidnest.fun', 'User-Agent': ua };
+    const suffix =
+      mediaType === 'movie'
+        ? `movie/${encodeURIComponent(tmdbId)}`
+        : `tv/${encodeURIComponent(tmdbId)}/${seasonNumber}/${episodeNumber}`;
+    await Promise.all(
+      ['vidlink', 'flixhq'].map(async (prov) => {
+        try {
+          const nonce = randomBytes(16).toString('base64url');
+          const json = await fetchJsonWithRetry(
+            `${cfg.apiOrigin}/${prov}/${suffix}?_n=${encodeURIComponent(nonce)}`,
+            hdrs,
+            3500
+          );
+          const dec = decryptVidNestPayload(json, cfg.secret);
+          if (dec) storeVidNestSubtitles(subKey, dec);
+        } catch {
+          // ignore
+        }
+      })
+    );
+    cached = vidnestSubtitlesCache.get(subKey);
+  }
+  if (!cached) return [];
+  return cached.tracks
+    .filter((t) => matchesPreferredSubtitleLang(String(t.lang || ''), preferredLang))
+    .slice(0, 4)
+    .map((t, idx) => ({ ...t, id: `${t.id}_${idx}`, lang: preferredLang }));
+}
+
 async function fetchVidNestDirectHlsStreams(params: {
   tmdbId: string;
   anilistId?: number;
@@ -6711,17 +7105,22 @@ async function fetchVidNestDirectHlsStreams(params: {
 
     specs.push(
       {
+        url: `${cfg.apiOrigin}/vidlink/${tmdbSuffix}`,
+        defaultRef: 'https://vidnest.fun/',
+        providerTag: 'NYXO Direct',
+      },
+      {
         url: `${cfg.apiOrigin}/flixhq/${tmdbSuffix}`,
         defaultRef: 'https://vidnest.fun/',
         providerTag: 'NYXO Direct HLS',
       },
       {
-        url: `${cfg.apiOrigin}/rpmvid/${tmdbSuffix}`,
+        url: `${cfg.apiOrigin}/hollymoviehd/${tmdbSuffix}`,
         defaultRef: 'https://vidnest.fun/',
         providerTag: 'NYXO Direct HLS',
       },
       {
-        url: `${cfg.apiOrigin}/yflix/${tmdbSuffix}`,
+        url: `${cfg.apiOrigin}/nextgencloudfabric/${tmdbSuffix}`,
         defaultRef: 'https://vidnest.fun/',
         providerTag: 'NYXO Direct HLS',
       },
@@ -6731,7 +7130,22 @@ async function fetchVidNestDirectHlsStreams(params: {
         providerTag: 'NYXO Direct HLS',
       },
       {
+        url: `${cfg.apiOrigin}/yflix/${tmdbSuffix}`,
+        defaultRef: 'https://vidnest.fun/',
+        providerTag: 'NYXO Direct HLS',
+      },
+      {
         url: `${cfg.apiOrigin}/ophim/${tmdbSuffix}`,
+        defaultRef: 'https://vidnest.fun/',
+        providerTag: 'NYXO Direct HLS',
+      },
+      {
+        url: `${cfg.apiOrigin}/vidzee/${tmdbSuffix}`,
+        defaultRef: 'https://vidnest.fun/',
+        providerTag: 'NYXO Direct HLS',
+      },
+      {
+        url: `${cfg.apiOrigin}/primesrc/${tmdbSuffix}?embed=voe`,
         defaultRef: 'https://vidnest.fun/',
         providerTag: 'NYXO Direct HLS',
       },
@@ -6752,19 +7166,30 @@ async function fetchVidNestDirectHlsStreams(params: {
     label: string;
     providerTag: string;
     isDubFallback?: boolean;
+    streamKind?: 'hls' | 'mp4';
+    codecHint?: string;
+    omitUa?: boolean;
   }> = [];
 
   let anyRawResponseOk = false;
+  const subCacheKey =
+    tmdbId && /^\d+$/.test(tmdbId)
+      ? `${tmdbId}:${mediaType === 'movie' ? 'movie' : 'tv'}:${seasonNumber}:${episodeNumber}`
+      : '';
 
   await Promise.all(
     specs.map(async (spec) => {
       try {
         const nonce = randomBytes(16).toString('base64url');
         const reqUrl = `${spec.url}${spec.url.includes('?') ? '&' : '?'}_n=${encodeURIComponent(nonce)}`;
-        const json = await fetchJsonWithRetry(reqUrl, vidnestHeaders, 3800);
+        const json = await fetchJsonWithRetry(reqUrl, vidnestHeaders, 4200);
         if (json && json.v === 2) anyRawResponseOk = true;
         const dec = decryptVidNestPayload(json, cfg.secret);
         if (!dec) return;
+
+        if (subCacheKey) {
+          storeVidNestSubtitles(subCacheKey, dec);
+        }
 
         const topCustomHeaders =
           dec?.headers && typeof dec.headers === 'object' ? (dec.headers as Record<string, string>) : undefined;
@@ -6774,6 +7199,7 @@ async function fetchVidNestDirectHlsStreams(params: {
           spec.defaultRef;
 
         if (typeof dec.url === 'string' && dec.url.startsWith('http')) {
+          const isMp4Url = /\.mp4(\?|$)/i.test(dec.url) || dec?.type === 'mp4';
           extractedUrls.push({
             rawUrl: dec.url,
             referer: ref,
@@ -6781,6 +7207,7 @@ async function fetchVidNestDirectHlsStreams(params: {
             label: String(dec.quality || '720p'),
             providerTag: spec.providerTag,
             isDubFallback: spec.isDubFallback,
+            streamKind: isMp4Url ? 'mp4' : 'hls',
           });
         }
 
@@ -6807,6 +7234,7 @@ async function fetchVidNestDirectHlsStreams(params: {
               ? (src.headers as Record<string, string>)
               : topCustomHeaders;
           const srcRef = srcHeaders?.Referer || srcHeaders?.referer || ref;
+          const isMp4Url = /\.mp4(\?|$)/i.test(u) || src?.type === 'mp4';
           extractedUrls.push({
             rawUrl: u,
             referer: srcRef,
@@ -6814,10 +7242,13 @@ async function fetchVidNestDirectHlsStreams(params: {
             label: String(src?.quality || src?.label || '720p'),
             providerTag: spec.providerTag,
             isDubFallback: spec.isDubFallback,
+            streamKind: isMp4Url ? 'mp4' : 'hls',
+            codecHint: String(src?.codecName || src?.codec || ''),
           });
         }
 
-        const nestedPlaylist = dec?.data?.stream?.playlist;
+        const nestedStream = dec?.data?.stream;
+        const nestedPlaylist = nestedStream?.playlist;
         if (typeof nestedPlaylist === 'string' && nestedPlaylist.startsWith('http')) {
           extractedUrls.push({
             rawUrl: nestedPlaylist,
@@ -6826,7 +7257,36 @@ async function fetchVidNestDirectHlsStreams(params: {
             label: '1080p',
             providerTag: spec.providerTag,
             isDubFallback: spec.isDubFallback,
+            streamKind: 'hls',
           });
+        }
+
+        const nestedQualities = nestedStream?.qualities;
+        if (nestedQualities && typeof nestedQualities === 'object') {
+          for (const [qKey, qObj] of Object.entries<any>(nestedQualities)) {
+            const qUrl = typeof qObj?.url === 'string' ? qObj.url.trim() : '';
+            if (!qUrl.startsWith('http')) continue;
+            const isHakuna = /\.hakunaymatata\.com/i.test(qUrl);
+            const qHeaders =
+              qObj?.headers && typeof qObj.headers === 'object'
+                ? (qObj.headers as Record<string, string>)
+                : undefined;
+            const qRef = isHakuna
+              ? 'none'
+              : qHeaders?.Referer || qHeaders?.referer || ref;
+            const isMp4 = qObj?.type === 'mp4' || /\.mp4(\?|$)/i.test(qUrl);
+            extractedUrls.push({
+              rawUrl: qUrl,
+              referer: qRef,
+              customHeaders: qHeaders,
+              label: /^\d+$/.test(qKey) ? `${qKey}p` : String(qKey || '720p'),
+              providerTag: spec.providerTag,
+              isDubFallback: spec.isDubFallback,
+              streamKind: isMp4 ? 'mp4' : 'hls',
+              codecHint: String(qObj?.codecName || ''),
+              omitUa: isHakuna,
+            });
+          }
         }
       } catch {
         // ignore individual endpoint timeout
@@ -6854,6 +7314,31 @@ async function fetchVidNestDirectHlsStreams(params: {
 
   const verifiedList = await Promise.all(
     uniqueCandidates.map(async (cand) => {
+      if (cand.streamKind === 'mp4') {
+        const vm = await verifyDirectMp4Stream({
+          rawUrl: cand.rawUrl,
+          label: cand.label,
+          refererUrl: cand.referer,
+          omitUa: cand.omitUa,
+          expectedOrigLang,
+          mediaType,
+          codecHint: cand.codecHint,
+        });
+        if (!vm) return null;
+        return {
+          cleanUrl: vm.cleanUrl,
+          qualityLabel: vm.qualityLabel,
+          latencyMs: vm.latencyMs,
+          resolutionScore: vm.resolutionScore,
+          langScore: cand.isDubFallback ? Math.min(vm.langScore, -10) : vm.langScore,
+          isHevcOnly: vm.isHevcOnly,
+          referer: vm.referer,
+          omitUa: vm.omitUa,
+          kind: 'mp4' as const,
+          providerTag: cand.providerTag,
+        };
+      }
+
       let effectiveReferer = cand.referer;
       let v = await verifyDirectM3u8Stream(
         { label: cand.label, rawUrl: cand.rawUrl },
@@ -6862,7 +7347,7 @@ async function fetchVidNestDirectHlsStreams(params: {
         mediaType
       );
 
-      // Some upstream CDNs (e.g. rpmvid / paretocdn) require VidNest's Cloudflare Worker proxy with custom headers
+      // Some upstream CDNs require VidNest's Cloudflare Worker proxy with custom headers
       if (!v && cand.customHeaders && Object.keys(cand.customHeaders).length > 0 && !cand.rawUrl.includes('workers.dev/')) {
         const hdrJson = encodeURIComponent(JSON.stringify(cand.customHeaders));
         const workerBase = cfg.workers[0] || DEFAULT_VIDNEST_CONFIG.workers[0];
@@ -6880,6 +7365,8 @@ async function fetchVidNestDirectHlsStreams(params: {
       return {
         ...v,
         referer: effectiveReferer,
+        omitUa: false,
+        kind: 'hls' as const,
         providerTag: cand.providerTag,
         langScore: cand.isDubFallback ? Math.min(v.langScore, -10) : v.langScore,
       };
@@ -6889,7 +7376,7 @@ async function fetchVidNestDirectHlsStreams(params: {
   const live = verifiedList.filter((x): x is NonNullable<typeof x> => Boolean(x));
   return live.map((item, idx) => ({
     title: `مصدر مباشر · ${item.qualityLabel}`,
-    url: buildStreamProxyUrl('hls', item.cleanUrl, item.referer),
+    url: buildStreamProxyUrl(item.kind, item.cleanUrl, item.referer, item.omitUa),
     sourceType: 'video',
     subtitleLabel,
     providerName: item.providerTag,
@@ -7066,6 +7553,250 @@ async function findArabicArchiveOrgStreams(params: {
   return [];
 }
 
+let cachedLarozaOrigin: { origin: string; expiresAt: number } | null = null;
+
+async function getLiveLarozaOrigin(forceRefresh = false): Promise<string> {
+  if (!forceRefresh && cachedLarozaOrigin && cachedLarozaOrigin.expiresAt > Date.now()) {
+    return cachedLarozaOrigin.origin;
+  }
+  const UA =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36';
+  try {
+    const res = await fetch('https://laroza.makeup/', {
+      signal: AbortSignal.timeout(4500),
+      headers: { 'User-Agent': UA, Accept: 'text/html' },
+      redirect: 'follow',
+    });
+    if (res.ok) {
+      const html = await res.text().catch(() => '');
+      const candidates = Array.from(
+        html.matchAll(/https:\/\/[a-z0-9.-]*laroza[a-z0-9.-]*/gi)
+      ).map((m) => m[0]);
+      if (/laroza/i.test(res.url)) candidates.unshift(res.url);
+      for (const raw of candidates) {
+        try {
+          const parsed = parseSafeExternalHttpUrl(raw);
+          if (parsed && /laroza/i.test(parsed.hostname) && !/laroza\.makeup$/i.test(parsed.hostname)) {
+            const origin = parsed.origin;
+            cachedLarozaOrigin = { origin, expiresAt: Date.now() + 30 * 60 * 1000 };
+            return origin;
+          }
+        } catch {
+          // ignore malformed origin candidate
+        }
+      }
+    }
+  } catch {
+    // fallback to known mirror
+  }
+  const fallback = 'https://laroza1.asia';
+  cachedLarozaOrigin = { origin: fallback, expiresAt: Date.now() + 10 * 60 * 1000 };
+  return fallback;
+}
+
+export function extractLarozaVideoCardsFromHtml(
+  html: string,
+  origin: string
+): Array<{ title: string; url: string; vid: string }> {
+  const out: Array<{ title: string; url: string; vid: string }> = [];
+  const seenVid = new Set<string>();
+  const originHost = (() => {
+    try {
+      return new URL(origin).hostname;
+    } catch {
+      return 'laroza1.asia';
+    }
+  })();
+
+  for (const m of html.matchAll(
+    /<a\b([^>]*href=["']([^"']*video\.php\?vid=([a-z0-9_-]+)[^"']*)["'][^>]*)>([\s\S]*?)<\/a>/gi
+  )) {
+    const attrs = m[1] || '';
+    const rawHref = (m[2] || '').trim();
+    const vid = (m[3] || '').trim();
+    const innerHtml = m[4] || '';
+    if (!vid || seenVid.has(vid)) continue;
+
+    let absUrl = '';
+    try {
+      const parsed = new URL(rawHref, origin);
+      if (!/laroza/i.test(parsed.hostname) && parsed.hostname !== originHost) continue;
+      absUrl = parsed.toString();
+    } catch {
+      continue;
+    }
+
+    const attrTitle = attrs.match(/\btitle=(["'])(.*?)\1/i)?.[2] || '';
+    const innerText = innerHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const title = decodeHtmlEntities(attrTitle || innerText).trim();
+    if (!title) continue;
+
+    seenVid.add(vid);
+    out.push({ title, url: absUrl, vid });
+  }
+  return out;
+}
+
+async function findArabicLarozaHlsSources(params: {
+  title: string;
+  mediaType: MediaType;
+  seasonNumber: number;
+  episodeNumber: number;
+  subtitleLabel: string;
+  tracker?: UpstreamProbeTracker;
+}): Promise<Array<WebSourceLink & { resolutionScore?: number }>> {
+  const { title, mediaType, seasonNumber, episodeNumber, subtitleLabel, tracker } = params;
+  const cleanTitle = title.replace(/\s*\(\d{4}\)\s*/g, '').trim();
+  if (!cleanTitle) return [];
+
+  const origin = await getLiveLarozaOrigin();
+  const UA =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36';
+  const headers = { 'User-Agent': UA, Referer: `${origin}/` };
+
+  const variants = buildMySeedSearchVariants(cleanTitle, mediaType, seasonNumber);
+  const searchQueries =
+    mediaType === 'movie'
+      ? variants.slice(0, 2)
+      : Array.from(new Set([`${variants[0] || cleanTitle} الحلقة ${episodeNumber}`, ...variants.slice(0, 2)])).slice(
+          0,
+          3
+        );
+
+  const searchHtmls = await Promise.all(
+    searchQueries.map((q) =>
+      fetchTextWithRetry(`${origin}/search.php?keywords=${encodeURIComponent(q)}`, headers, 6500)
+    )
+  );
+  if (searchHtmls.some((h) => Boolean(h))) {
+    if (tracker) tracker.respondedCount++;
+  } else {
+    if (tracker) tracker.hadUpstreamError = true;
+    return [];
+  }
+
+  const allCards: Array<{ title: string; url: string; vid: string }> = [];
+  const seenVids = new Set<string>();
+  for (const html of searchHtmls) {
+    if (!html) continue;
+    for (const card of extractLarozaVideoCardsFromHtml(html, origin)) {
+      if (seenVids.has(card.vid)) continue;
+      seenVids.add(card.vid);
+      if (isStrictArabicWorkMatch(cleanTitle, card.title, mediaType, seasonNumber)) {
+        allCards.push(card);
+      }
+    }
+  }
+  if (allCards.length === 0) return [];
+
+  let targetCard: { title: string; url: string; vid: string } | null = null;
+  if (mediaType === 'movie') {
+    targetCard = allCards[0];
+  } else {
+    targetCard =
+      allCards.find((c) => matchesEpisodeNumber(normalizeArabicText(c.title), episodeNumber)) || null;
+    if (!targetCard) {
+      // Inspect a matching episode's page for sibling episode cards (Laroza shows the series episode list on video.php)
+      const sampleHtml = await fetchTextWithRetry(allCards[0].url, headers, 6500);
+      if (sampleHtml) {
+        const siblingCards = extractLarozaVideoCardsFromHtml(sampleHtml, origin).filter((c) =>
+          isStrictArabicWorkMatch(cleanTitle, c.title, mediaType, seasonNumber)
+        );
+        targetCard =
+          siblingCards.find((c) => matchesEpisodeNumber(normalizeArabicText(c.title), episodeNumber)) ||
+          null;
+      }
+    }
+  }
+  if (!targetCard) return [];
+
+  const playUrl = `${origin}/play.php?vid=${encodeURIComponent(targetCard.vid)}`;
+  const playHtml = await fetchTextWithRetry(playUrl, { 'User-Agent': UA, Referer: targetCard.url }, 8000);
+  if (!playHtml) return [];
+
+  const embedUrls = Array.from(
+    new Set(
+      Array.from(playHtml.matchAll(/data-embed-url=["']([^"']+)["']/gi))
+        .map((m) => (m[1] || '').trim())
+        .filter((u) => {
+          const safe = parseSafeExternalHttpUrl(u);
+          if (!safe) return false;
+          return /(?:okhd|film77|vidoba|mp4plus|anafast|vidspeed|okprime|ok\.ru|vk\.com)/i.test(
+            safe.hostname
+          );
+        })
+    )
+  ).slice(0, 4);
+
+  if (embedUrls.length === 0) return [];
+
+  const results: Array<WebSourceLink & { resolutionScore?: number }> = [];
+  const seenStreamUrls = new Set<string>();
+
+  await Promise.all(
+    embedUrls.map(async (embedUrl) => {
+      try {
+        if (/ok\.ru\/videoembed/i.test(embedUrl)) {
+          const okStreams = await resolveOkRuDirectStreams({
+            embedUrl,
+            subtitleLabel,
+            expectedOrigLang: 'ar',
+            mediaType,
+          });
+          for (const s of okStreams) {
+            if (!seenStreamUrls.has(s.url)) {
+              seenStreamUrls.add(s.url);
+              results.push(s);
+            }
+          }
+          return;
+        }
+
+        const embedOrigin = `${new URL(embedUrl).origin}/`;
+        const embedHtml = await fetchTextWithRetry(
+          embedUrl,
+          { 'User-Agent': UA, Referer: playUrl },
+          6000
+        );
+        if (!embedHtml) return;
+
+        const unpacked = `${embedHtml}\n${unpackDeanEdwardsPacker(embedHtml)}`;
+        const m3u8Matches = Array.from(
+          unpacked.matchAll(/https?:\/\/[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*/gi)
+        ).map((m) => m[0]);
+
+        for (const rawM3u8 of Array.from(new Set(m3u8Matches)).slice(0, 2)) {
+          if (seenStreamUrls.has(rawM3u8)) continue;
+          const verified = await verifyDirectM3u8Stream(
+            { label: '1080p', rawUrl: rawM3u8 },
+            embedOrigin,
+            '',
+            mediaType
+          );
+          if (!verified) continue;
+          seenStreamUrls.add(verified.cleanUrl);
+          results.push({
+            title: `المصدر العربي السريع · ${verified.qualityLabel}`,
+            url: buildStreamProxyUrl('hls', verified.cleanUrl, embedOrigin),
+            sourceType: 'video',
+            subtitleLabel,
+            providerName: 'NYXO Arabic Laroza HLS',
+            isBackup: false,
+            supportsSubtitles: false,
+            latencyMs: verified.latencyMs,
+            resolutionScore: verified.resolutionScore,
+          });
+          break;
+        }
+      } catch {
+        // ignore single embed failure
+      }
+    })
+  );
+
+  return results;
+}
+
 export function mergeVerifiedDirectStreams(
   streams: Array<WebSourceLink & { resolutionScore?: number; langScore?: number; isHevcOnly?: boolean }>
 ): WebSourceLink[] {
@@ -7082,17 +7813,17 @@ export function mergeVerifiedDirectStreams(
   if (deduped.length === 0) return [];
 
   deduped.sort((a, b) => {
-    // Highest known resolution ALWAYS ranks first so 1080p/720p are never placed below 480p
+    // Universally browser-playable H.264 streams beat HEVC-only streams
+    const hevcA = a.isHevcOnly ? 1 : 0;
+    const hevcB = b.isHevcOnly ? 1 : 0;
+    if (hevcA !== hevcB) return hevcA - hevcB;
+    // Highest known resolution ranks first among playable streams
     const resDiff = (b.resolutionScore || 0) - (a.resolutionScore || 0);
     if (resDiff !== 0) return resDiff;
     // Original / undetermined language streams beat English dub fallbacks at equal resolution
     const origA = (a.langScore ?? 10) >= 0 ? 1 : 0;
     const origB = (b.langScore ?? 10) >= 0 ? 1 : 0;
     if (origB !== origA) return origB - origA;
-    // Universally browser-playable H.264 streams beat HEVC-only streams
-    const hevcA = a.isHevcOnly ? 1 : 0;
-    const hevcB = b.isHevcOnly ? 1 : 0;
-    if (hevcA !== hevcB) return hevcA - hevcB;
     const cleanLangA = (a.langScore ?? 10) <= 2 ? 0 : 1;
     const cleanLangB = (b.langScore ?? 10) <= 2 ? 0 : 1;
     if (cleanLangB !== cleanLangA) return cleanLangB - cleanLangA;
@@ -7333,8 +8064,16 @@ async function searchArabicUpstreamSources(params: {
   const { title, mediaType, seasonNumber, episodeNumber, subtitleLanguage } = params;
   let { imdbId, tmdbId } = params;
   const tracker: UpstreamProbeTracker = { respondedCount: 0, hadUpstreamError: false };
-  const [mySeedRes, dmRes, archiveRes] = await Promise.allSettled([
+  const [mySeedRes, larozaRes, dmRes, archiveRes] = await Promise.allSettled([
     fetchMySeedArabicDirectStreams({
+      title,
+      mediaType,
+      seasonNumber,
+      episodeNumber,
+      subtitleLabel: subtitleLanguage,
+      tracker,
+    }),
+    findArabicLarozaHlsSources({
       title,
       mediaType,
       seasonNumber,
@@ -7359,10 +8098,12 @@ async function searchArabicUpstreamSources(params: {
   ]);
 
   const mySeedStreams = mySeedRes.status === 'fulfilled' ? mySeedRes.value : [];
+  const larozaStreams = larozaRes.status === 'fulfilled' ? larozaRes.value : [];
   const dailymotionStreams = dmRes.status === 'fulfilled' ? dmRes.value : [];
   const archiveStreams = archiveRes.status === 'fulfilled' ? archiveRes.value : [];
   if (
     mySeedRes.status === 'rejected' ||
+    larozaRes.status === 'rejected' ||
     dmRes.status === 'rejected' ||
     archiveRes.status === 'rejected'
   ) {
@@ -7371,6 +8112,7 @@ async function searchArabicUpstreamSources(params: {
 
   const arabicCombined = mergeVerifiedDirectStreams([
     ...mySeedStreams,
+    ...larozaStreams,
     ...dailymotionStreams,
     ...archiveStreams,
   ]);
@@ -7459,14 +8201,16 @@ async function _findWatchSourcesForEpisodeWithMeta(
 
   const hasArabicTitle = hasArabicScript(title);
   const explicitArabicSub =
-    (subtitleLanguage.includes('عربي') && !subtitleLanguage.includes('مترجم')) ||
-    /Original\s*\(Arabic\)/i.test(subtitleLanguage);
+    /النسخة الأصلية\s*\(\s*عربي\s*\)|عربي\s*أصلي|Original\s*\(\s*Arabic\s*\)/i.test(
+      subtitleLanguage || ''
+    );
   const normalizedExplicitOrigLang = String(params.originalLanguage || '').trim().toLowerCase();
   const isArabic =
     isArabicOrigin === true ||
-    explicitArabicSub ||
     normalizedExplicitOrigLang === 'ar' ||
-    (!imdbId && !tmdbId && !resolvedAnilistId && hasArabicTitle);
+    (isArabicOrigin !== false &&
+      (!normalizedExplicitOrigLang || normalizedExplicitOrigLang === 'ar') &&
+      (explicitArabicSub || (!imdbId && !tmdbId && !resolvedAnilistId && hasArabicTitle)));
 
   // Legacy card fallback: resolve IMDb/TMDB dynamically when old library items lack IDs
   if (!isArabic && !imdbId && !tmdbId && title.trim()) {
@@ -7512,6 +8256,7 @@ async function _findWatchSourcesForEpisodeWithMeta(
         explicitLang: params.originalLanguage,
         mediaType,
         imdbId,
+        tmdbId,
       });
 
   if (isArabic || expectedOrigLang === 'ar') {
@@ -7636,10 +8381,15 @@ async function _findWatchSourcesForEpisodeWithMeta(
 }
 
 function matchesPreferredSubtitleLang(trackLang: string, preferredLang: string): boolean {
-  const raw = trackLang.trim().toLowerCase();
+  const raw = trackLang
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .trim()
+    .toLowerCase();
   const pref = preferredLang.trim().toLowerCase();
   if (!raw) return false;
-  if (pref === 'ar') return /^(ar|ara|arabic)\b/.test(raw);
+  if (pref === 'ar') {
+    return /^(?:ar|ara|arabic)\b/.test(raw) || /(?:^|[\s_-])(?:العربية|عربي)(?:$|[\s_-])/.test(raw);
+  }
   if (pref === 'en') return /^(en|eng|english)\b/.test(raw);
   if (pref === 'fr') return /^(fr|fre|fra|french|fran[cç]ais)\b/.test(raw);
   if (pref === 'es') return /^(es|spa|spanish|espa[nñ]ol)\b/.test(raw);
@@ -7850,6 +8600,7 @@ async function fetchYifyMovieSubtitles(
 async function fetchAndDecodeSubtitlePayload(url: string): Promise<string> {
   if (!isSafeExternalTargetUrl(url)) return '';
   const isRezesubs = /rezesubs\.com|vidzee\.wtf/i.test(url);
+  const needsChromeUa = isRezesubs || /workers\.dev|hakunaymatata\.com/i.test(url);
   const res = await fetch(url, {
     signal: AbortSignal.timeout(4500),
     headers: isRezesubs
@@ -7858,6 +8609,11 @@ async function fetchAndDecodeSubtitlePayload(url: string): Promise<string> {
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
           Referer: 'https://player.vidzee.wtf/',
           Origin: 'https://player.vidzee.wtf',
+        }
+      : needsChromeUa
+      ? {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
         }
       : { 'User-Agent': 'TemporaryUserAgent' },
   });
@@ -8724,7 +9480,7 @@ async function gatherAndRankSubtitles(params: {
   const videoId =
     kind === 'movie' ? imdbId : `${imdbId}:${seasonNumber}:${episodeNumber}`;
 
-  const [vidzeeRawSubs, stremioData, restOsTracks, vdrkTracks, yifyTracks] = await Promise.all([
+  const [vidzeeRawSubs, stremioData, restOsTracks, vdrkTracks, yifyTracks, vidnestSubTracks] = await Promise.all([
     tmdbId
       ? fetchVidZeeSubtitlesRaw({
           tmdbId,
@@ -8762,6 +9518,15 @@ async function gatherAndRankSubtitles(params: {
           arr.map((item) => ({ ...item, sourceName: 'YIFY' }))
         )
       : Promise.resolve([]),
+    tmdbId
+      ? getVidNestSubtitlesFallback({
+          tmdbId,
+          mediaType,
+          seasonNumber,
+          episodeNumber,
+          preferredLang: preferred,
+        })
+      : Promise.resolve([]),
   ]);
 
   const vidzeeTracks = mapVidZeeSubsByLang(vidzeeRawSubs, preferred);
@@ -8778,6 +9543,7 @@ async function gatherAndRankSubtitles(params: {
     ...yifyTracks,
     ...vidzeeTracks,
     ...stremioMatching,
+    ...vidnestSubTracks,
   ];
   const seenUrls = new Set<string>();
   const uniqueTracks = combined.filter((t) => {

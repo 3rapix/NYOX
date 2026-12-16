@@ -113,10 +113,12 @@ export function WatchView({
   // Arabic-titled item. Manual and bulk imports must declare it (see the note in the patch report).
   const isArabicOrigin = Boolean(
     media.originalLanguage === 'ar' ||
-      (media.subtitleLanguage?.includes('عربي') && !media.subtitleLanguage?.includes('مترجم')) ||
-      /Original\s*\(Arabic\)/i.test(media.subtitleLanguage || '') ||
-      media.provider?.includes('المحتوى العربي') ||
-      media.provider?.includes('Arabic Content')
+      (!media.originalLanguage &&
+        (/النسخة الأصلية\s*\(\s*عربي\s*\)|عربي\s*أصلي|Original\s*\(\s*Arabic\s*\)/i.test(
+          media.subtitleLanguage || ''
+        ) ||
+          media.provider?.includes('المحتوى العربي') ||
+          media.provider?.includes('Arabic Content')))
   );
 
   useEffect(() => {

@@ -1,7 +1,10 @@
+import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildMySeedSearchVariants,
   clearTitleSourcesCacheForTest,
+  extractLarozaVideoCardsFromHtml,
+  findSubtitlesForMedia,
   findWatchSourcesWithStatus,
   isStrictArabicWorkMatch,
   mergeVerifiedDirectStreams,
@@ -200,6 +203,194 @@ describe('Arabic search variants and strict matching', () => {
     expect(isStrictArabicWorkMatch('تيتو', 'فيلم تيتو بطولة احمد السقا كامل', 'movie', 1)).toBe(true);
     expect(isStrictArabicWorkMatch('تيتو', 'اعلان فيلم تيتو', 'movie', 1)).toBe(false);
     expect(isStrictArabicWorkMatch('الاختيار', 'مسلسل الاختيار 2 الحلقة 1', 'series', 1)).toBe(false);
+  });
+
+  it('includes Arabic orthographic variants like تاش ما تاش <-> طاش ما طاش and stripped seasons', () => {
+    const tash = buildMySeedSearchVariants('تاش ما تاش', 'series', 1);
+    expect(tash).toContain('طاش ما طاش');
+    const shabab = buildMySeedSearchVariants('شباب البومب 13', 'series', 13);
+    expect(shabab).toContain('شباب البومب');
+    expect(shabab).toContain('شباب البومب 13');
+  });
+
+  it('extracts Laroza video cards from HTML including title attributes and inner text', () => {
+    const html = `
+      <div>
+        <a href="./video.php?vid=abc123" title="مسلسل حرب الجبالي الحلقة 1 الاولي"></a>
+        <a href="https://laroza1.asia/video.php?vid=def456"><span>مسلسل العتاولة 2 الحلقة 4</span></a>
+      </div>
+    `;
+    const cards = extractLarozaVideoCardsFromHtml(html, 'https://laroza1.asia');
+    expect(cards).toHaveLength(2);
+    expect(cards[0]).toEqual({
+      title: 'مسلسل حرب الجبالي الحلقة 1 الاولي',
+      url: 'https://laroza1.asia/video.php?vid=abc123',
+      vid: 'abc123',
+    });
+    expect(cards[1].title).toBe('مسلسل العتاولة 2 الحلقة 4');
+    expect(cards[1].vid).toBe('def456');
+  });
+});
+
+describe('Multi-country playback, HEVC fallback ranking, and diacritic Arabic captions', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    clearTitleSourcesCacheForTest();
+  });
+
+  it('deprioritizes HEVC-only streams behind universally playable H.264 while keeping HEVC when alone', () => {
+    const withH264 = mergeVerifiedDirectStreams([
+      {
+        ...makeVideoSource('/api/stream/mp4?url=https%3A%2F%2Fbcdn.hakunaymatata.com%2Fhevc1080.mp4', '1080p'),
+        resolutionScore: 1080,
+        isHevcOnly: true,
+      },
+      {
+        ...makeVideoSource('/api/stream/mp4?url=https%3A%2F%2Fbcdn.hakunaymatata.com%2Fh264720.mp4', '720p'),
+        resolutionScore: 720,
+        isHevcOnly: false,
+      },
+    ]);
+    expect(withH264[0].url).toContain('h264720.mp4');
+    expect(withH264[1].url).toContain('hevc1080.mp4');
+
+    const hevcOnly = mergeVerifiedDirectStreams([
+      {
+        ...makeVideoSource('/api/stream/mp4?url=https%3A%2F%2Fbcdn.hakunaymatata.com%2Fonly720.mp4', '720p'),
+        resolutionScore: 720,
+        isHevcOnly: true,
+      },
+    ]);
+    expect(hevcOnly).toHaveLength(1);
+    expect(hevcOnly[0].url).toContain('only720.mp4');
+  });
+
+  it('routes IMDb/TMDB foreign shows with "ترجمة عربية" subtitleLabel to VidNest MP4 + captions (not Arabic MySeed)', async () => {
+    clearTitleSourcesCacheForTest();
+    const calledUrls: string[] = [];
+    // Valid minimal MP4 header with ftyp + avc1 box so verifyDirectMp4Stream detects playable H.264 MP4
+    const fakeMp4Head = Buffer.from(
+      '\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2avc1mp41' + 'A'.repeat(4200),
+      'latin1'
+    );
+    const fakeSrt =
+      '1\n00:00:01,000 --> 00:00:04,000\nمرحبا بكم\n\n2\n00:00:05,000 --> 00:00:08,000\nالقواعد\n\n' +
+      Array.from({ length: 15 }, (_, i) => `${i + 3}\n00:00:${10 + i},000 --> 00:00:${11 + i},000\nسطر ${i}\n`).join('\n');
+
+    const testVidNestSecret = 'TestVidNestSecretKeyForUnitTesting1234567890';
+    const encryptV2 = (payloadObj: unknown, nonce: string): { v: number; n: string; d: string } => {
+      const key = createHash('sha256').update(`${nonce}|${testVidNestSecret}`).digest();
+      const iv = randomBytes(12);
+      const cipher = createCipheriv('aes-256-gcm', key, iv);
+      const ct = Buffer.concat([cipher.update(JSON.stringify(payloadObj), 'utf8'), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      return {
+        v: 2,
+        n: nonce,
+        d: Buffer.concat([iv, ct, tag]).toString('base64url'),
+      };
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        calledUrls.push(url);
+        if (url.includes('vidnest.fun/movie/')) {
+          return new Response('<script src="/_next/static/chunks/abcdef123456.js"></script>', {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          });
+        }
+        if (url.includes('/_next/static/chunks/abcdef123456.js')) {
+          return new Response(`"https://promox.vidnest.fun";"${testVidNestSecret}";`, {
+            status: 200,
+            headers: { 'content-type': 'application/javascript' },
+          });
+        }
+        if (url.includes('api.themoviedb.org/3/tv/330613')) {
+          return new Response(JSON.stringify({ id: 330613, original_language: 'th' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (url.includes('promox.vidnest.fun/vidlink/tv/330613/1/2')) {
+          const n = new URL(url).searchParams.get('_n') || 'testnonce';
+          return new Response(
+            JSON.stringify(
+              encryptV2(
+                {
+                  data: {
+                    stream: {
+                      qualities: {
+                        '720': { url: 'https://bcdn.hakunaymatata.com/rules_ep2.mp4', type: 'mp4', codecName: 'h264' },
+                      },
+                      captions: [
+                        {
+                          language: 'اَلْعَرَبِيَّةُ',
+                          type: 'srt',
+                          url: 'https://cacdn.hakunaymatata.com/subtitle/rules_ep2_ar.srt',
+                        },
+                      ],
+                    },
+                  },
+                },
+                n
+              )
+            ),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        if (url.includes('bcdn.hakunaymatata.com/rules_ep2.mp4')) {
+          return new Response(fakeMp4Head, {
+            status: 206,
+            headers: { 'content-type': 'video/mp4' },
+          });
+        }
+        if (url.includes('cacdn.hakunaymatata.com/subtitle/rules_ep2_ar.srt')) {
+          return new Response(fakeSrt, {
+            status: 200,
+            headers: { 'content-type': 'text/plain; charset=utf-8' },
+          });
+        }
+        if (url.includes('promox.vidnest.fun/')) {
+          return new Response(JSON.stringify({}), { status: 404 });
+        }
+        return new Response('', { status: 404 });
+      })
+    );
+
+    const res = await findWatchSourcesWithStatus(
+      {
+        title: 'The Rules',
+        mediaType: 'series',
+        imdbId: 'tt50252733',
+        tmdbId: '330613',
+        seasonNumber: 1,
+        episodeNumber: 2,
+        subtitleLanguage: 'ترجمة عربية',
+        isArabicOrigin: false,
+      },
+      { retryBackoffMs: 1 }
+    );
+
+    expect(calledUrls.some((u) => u.includes('myseed') || u.includes('arabseed'))).toBe(false);
+    expect(res.sources.length).toBeGreaterThan(0);
+    expect(res.sources[0].url).toContain('/api/stream/mp4');
+    expect(res.sources[0].url).toContain('ua=none');
+
+    const subs = await findSubtitlesForMedia({
+      imdbId: 'tt50252733',
+      tmdbId: '330613',
+      title: 'The Rules',
+      mediaType: 'series',
+      seasonNumber: 1,
+      episodeNumber: 2,
+      preferredLang: 'ar',
+    });
+    expect(subs.length).toBeGreaterThan(0);
+    expect(subs.some((s) => s.rawUrl.includes('rules_ep2_ar.srt'))).toBe(true);
   });
 });
 
