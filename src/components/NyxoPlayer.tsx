@@ -521,6 +521,10 @@ export function NyxoPlayer({
   onFailoverRef.current = onFailoverSource;
   const onProgressRef = useRef(onProgress);
   onProgressRef.current = onProgress;
+  const onResyncSubtitlesRef = useRef(onResyncSubtitles);
+  onResyncSubtitlesRef.current = onResyncSubtitles;
+  const onAutoSwitchSubtitleRef = useRef(onAutoSwitchSubtitle);
+  onAutoSwitchSubtitleRef.current = onAutoSwitchSubtitle;
   const initialTimeRef = useRef(initialTime);
   initialTimeRef.current = initialTime;
 
@@ -562,6 +566,7 @@ export function NyxoPlayer({
   >({ kind: 'idle' });
   const userNudgedThisSessionRef = useRef(false);
   const hasAutoSwitchedRef = useRef(false);
+  const userPickedSubThisSessionRef = useRef(false);
   const alignedPairsThisSessionRef = useRef<Set<string>>(new Set());
   const pendingSwitchedAlignmentRef = useRef<{
     vttUrl: string;
@@ -832,6 +837,7 @@ export function NyxoPlayer({
     setAutoSyncStatus({ kind: 'idle' });
     userNudgedThisSessionRef.current = false;
     hasAutoSwitchedRef.current = false;
+    userPickedSubThisSessionRef.current = false;
     alignedPairsThisSessionRef.current.clear();
     pendingSwitchedAlignmentRef.current = null;
     pendingTrackRebaseRef.current = null;
@@ -975,6 +981,8 @@ export function NyxoPlayer({
     }
   }, [playbackRate, volume, isMuted, effectiveSourceType, effectiveUrl]);
 
+  const hasResyncHandler = Boolean(onResyncSubtitles);
+
   // Automatic on-load audio/subtitle alignment (runs immediately in parallel with stream startup, max 1 correction & 1 track switch per session)
   useEffect(() => {
     if (
@@ -986,7 +994,7 @@ export function NyxoPlayer({
       !effectiveSubUrl ||
       !subHash ||
       subHash === 'empty' ||
-      !onResyncSubtitles ||
+      !hasResyncHandler ||
       userNudgedThisSessionRef.current
     ) {
       return;
@@ -1046,9 +1054,9 @@ export function NyxoPlayer({
       if (cancelled || userNudgedThisSessionRef.current) return;
       setAutoSyncStatus({ kind: 'working' });
 
-      const result = await onResyncSubtitles({
+      const result = await onResyncSubtitlesRef.current?.({
         cueIntervals: cues.map((c) => ({ start: c.start, end: c.end })),
-        allowSwitch: !hasAutoSwitchedRef.current,
+        allowSwitch: !hasAutoSwitchedRef.current && !userPickedSubThisSessionRef.current,
         hasManualAlignment: userNudgedThisSessionRef.current,
         silent: false,
       });
@@ -1061,11 +1069,17 @@ export function NyxoPlayer({
         return;
       }
 
+      if (result?.switchedSubtitle && userPickedSubThisSessionRef.current) {
+        setAutoSyncStatus({ kind: 'idle' });
+        return;
+      }
+
       if (
         result?.ok &&
         result.switchedSubtitle &&
         result.switchedTrack?.vttUrl &&
         !hasAutoSwitchedRef.current &&
+        !userPickedSubThisSessionRef.current &&
         Array.isArray(result.anchors) &&
         result.anchors.length > 0
       ) {
@@ -1090,7 +1104,7 @@ export function NyxoPlayer({
             alignment: winnerAlignment,
           };
           saveChosenSubtitleTrack(effectiveMediaKey, sourceKey, result.switchedTrack);
-          onAutoSwitchSubtitle?.(result.switchedTrack);
+          onAutoSwitchSubtitleRef.current?.(result.switchedTrack);
           setSelectedRemoteSubUrl(result.switchedTrack.vttUrl);
           setAutoSyncStatus({
             kind: 'done',
@@ -1159,8 +1173,7 @@ export function NyxoPlayer({
     subHash,
     userId,
     lang,
-    onResyncSubtitles,
-    onAutoSwitchSubtitle,
+    hasResyncHandler,
     persistAlignment,
     showOsd,
   ]);
@@ -2248,14 +2261,18 @@ export function NyxoPlayer({
       alignment: alignmentRef.current,
       mediaTime: curMediaT,
     };
+    userPickedSubThisSessionRef.current = true;
+    hasAutoSwitchedRef.current = true;
     setSubTrackError('');
+    saveChosenSubtitleTrack(effectiveMediaKey, sourceKey, nextAlternateSubtitle);
     setSelectedRemoteSubUrl(nextAlternateSubtitle.vttUrl);
     setSubEnabled(true);
     setSubPromptAnswered(true);
     if (!nextAlternateSubtitle.isNaturalAlt) {
+      onAutoSwitchSubtitleRef.current?.(nextAlternateSubtitle);
       onChangeSource(effectiveUrl, effectiveSourceType, nextAlternateSubtitle.vttUrl);
     }
-  }, [nextAlternateSubtitle, onChangeSource, effectiveUrl, effectiveSourceType, embedPlaybackTime]);
+  }, [nextAlternateSubtitle, onChangeSource, effectiveUrl, effectiveSourceType, effectiveMediaKey, sourceKey, embedPlaybackTime]);
 
   const activeWebSource = webSources.find((s) => s.url === effectiveUrl) || webSources[0];
   const activeQualityBadge = activeWebSource
@@ -3348,6 +3365,8 @@ export function NyxoPlayer({
                                         alignment: alignmentRef.current,
                                         mediaTime: curMediaT,
                                       };
+                                      userPickedSubThisSessionRef.current = true;
+                                      hasAutoSwitchedRef.current = true;
                                       setSubTrackError('');
                                       saveChosenSubtitleTrack(effectiveMediaKey, sourceKey, sub);
                                       setSelectedRemoteSubUrl(sub.vttUrl);
@@ -3357,7 +3376,7 @@ export function NyxoPlayer({
                                       setSubPromptAnswered(true);
                                       subPromptAnsweredRef.current = true;
                                       if (!sub.isNaturalAlt) {
-                                        onAutoSwitchSubtitle?.(sub);
+                                        onAutoSwitchSubtitleRef.current?.(sub);
                                       }
                                       showOsd(
                                         sub.isNaturalAlt
