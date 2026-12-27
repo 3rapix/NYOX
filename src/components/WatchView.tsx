@@ -106,6 +106,11 @@ export function WatchView({
   const [isChangingSubLang, setIsChangingSubLang] = useState(false);
   const [isResyncingSubtitles, setIsResyncingSubtitles] = useState(false);
   const [preferredSubLang, setPreferredSubLang] = useState('ar');
+  const preferredSubLangRef = useRef(preferredSubLang);
+  preferredSubLangRef.current = preferredSubLang;
+  const failedSourceUrlsRef = useRef<Set<string>>(new Set());
+  const userDismissedSourceUrlsRef = useRef<Set<string>>(new Set());
+  const lastEpisodeIdentityRef = useRef<string>('');
   const triedSubUrlsRef = useRef<Set<string>>(new Set());
 
   // Arabic-origin is taken only from stored data that says so explicitly. It is never inferred
@@ -240,6 +245,8 @@ export function WatchView({
     if (sessionStatus === 'active' && prev === 'expired') {
       setNeedsFreshSourcesAfterReauth(true);
       setManualPickedUrl(null);
+      failedSourceUrlsRef.current.clear();
+      userDismissedSourceUrlsRef.current.clear();
       setWebSources([]);
       setSourceErrorKind('none');
       setIsSearchingSources(true);
@@ -285,7 +292,7 @@ export function WatchView({
               seasonNumber: streamSeasonNumber,
               episodeNumber: streamEpisodeNumber,
               subtitleLanguage: media.subtitleLanguage,
-              preferredLang: preferredSubLang,
+              preferredLang: preferredSubLangRef.current,
               isArabicOrigin,
               originalLanguage:
                 media.originalLanguage || (media.mediaType === 'anime' ? 'ja' : undefined),
@@ -311,7 +318,7 @@ export function WatchView({
                   mediaType: effectiveWatchMediaType,
                   seasonNumber: streamSeasonNumber,
                   episodeNumber: streamEpisodeNumber,
-                  preferredLang: preferredSubLang,
+                  preferredLang: preferredSubLangRef.current,
                 }),
               })
                 .then(async (r) => {
@@ -389,7 +396,13 @@ export function WatchView({
       }
     };
 
-    setManualPickedUrl(null);
+    const nextEpisodeIdentity = `${media.id}::s${streamSeasonNumber}e${streamEpisodeNumber}`;
+    if (lastEpisodeIdentityRef.current !== nextEpisodeIdentity) {
+      lastEpisodeIdentityRef.current = nextEpisodeIdentity;
+      setManualPickedUrl(null);
+      failedSourceUrlsRef.current.clear();
+      userDismissedSourceUrlsRef.current.clear();
+    }
     setResyncedSubUrl(null);
     triedSubUrlsRef.current.clear();
     loadSourcesAndSubtitles();
@@ -409,7 +422,6 @@ export function WatchView({
     epTmdbId,
     epSubTitleQuery,
     isArabicOrigin,
-    preferredSubLang,
     streamSeasonNumber,
     streamEpisodeNumber,
     currentEpisode?.number,
@@ -490,7 +502,11 @@ export function WatchView({
       }
       const nextSources = Array.isArray(data.sources) ? data.sources : [];
       setWebSources(nextSources);
-      setManualPickedUrl(null);
+      failedSourceUrlsRef.current.clear();
+      userDismissedSourceUrlsRef.current.clear();
+      setManualPickedUrl((prev) =>
+        prev && nextSources.some((s: WebSourceLink) => s.url === prev) ? prev : null
+      );
       if (nextSources.length === 0) {
         if (data?.upstreamFailed) {
           setSourceErrorKind('network_or_upstream');
@@ -570,7 +586,14 @@ export function WatchView({
     subtitleUrl?: string
   ) => {
     if (!currentSeason || !currentEpisode) return;
-    if (url) setManualPickedUrl(url);
+    if (url && url !== activeSourceUrl) {
+      if (activeSourceUrl) {
+        userDismissedSourceUrlsRef.current.add(activeSourceUrl);
+      }
+      userDismissedSourceUrlsRef.current.delete(url);
+      failedSourceUrlsRef.current.delete(url);
+      setManualPickedUrl(url);
+    }
     const updatedEpisodes = currentSeason.episodes.map((ep) => {
       if (ep.number !== currentEpisode.number) return ep;
       return {
@@ -941,11 +964,18 @@ export function WatchView({
           onSearchSources={handleManualSearchSources}
           onChangeSource={handleUpdateSource}
           onFailoverSource={(failedUrl) => {
+            if (failedUrl) {
+              failedSourceUrlsRef.current.add(failedUrl);
+            }
             const curIdx = webSources.findIndex((s) => s.url === failedUrl);
-            const nextSrc =
-              curIdx >= 0 && curIdx + 1 < webSources.length
-                ? webSources[curIdx + 1]
-                : webSources.find((s) => s.url !== failedUrl);
+            const isEligible = (s: WebSourceLink) =>
+              Boolean(s.url) &&
+              s.url !== failedUrl &&
+              !failedSourceUrlsRef.current.has(s.url) &&
+              !userDismissedSourceUrlsRef.current.has(s.url);
+            const forwardCandidate =
+              curIdx >= 0 ? webSources.slice(curIdx + 1).find(isEligible) : undefined;
+            const nextSrc = forwardCandidate || webSources.find(isEligible);
             if (nextSrc) {
               setManualPickedUrl(nextSrc.url);
               return true;

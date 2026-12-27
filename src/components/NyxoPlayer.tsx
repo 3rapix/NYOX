@@ -513,6 +513,7 @@ export function NyxoPlayer({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const attachedPipelineUrlRef = useRef<string>('');
   const lastProgressSaveRef = useRef(0);
   const hasNativePostMessageTimeRef = useRef(false);
   const hudTimerRef = useRef<number | null>(null);
@@ -1870,6 +1871,7 @@ export function NyxoPlayer({
   // Direct / HLS <video> setup — keeps <video> mounted across source loads so fullscreen & user-activation persist
   useEffect(() => {
     const v = videoRef.current;
+    attachedPipelineUrlRef.current = '';
     if (!v || effectiveSourceType !== 'video' || !effectiveUrl) {
       if (hlsRef.current) {
         hlsRef.current.destroy();
@@ -1981,10 +1983,12 @@ export function NyxoPlayer({
             },
           });
           hlsRef.current = hls;
+          attachedPipelineUrlRef.current = effectiveUrl;
           hls.loadSource(effectiveUrl);
           hls.attachMedia(v);
           hls.on(Hls.Events.MANIFEST_PARSED, onReady);
           hls.on(Hls.Events.ERROR, (_evt, data) => {
+            if (cancelled) return;
             const httpStatus = Number(
               data?.response?.code ??
                 (data?.networkDetails as { status?: number } | undefined)?.status ??
@@ -2027,11 +2031,13 @@ export function NyxoPlayer({
           return;
         }
         if (v.canPlayType('application/vnd.apple.mpegurl')) {
+          attachedPipelineUrlRef.current = effectiveUrl;
           v.src = effectiveUrl;
         } else {
           setVideoError(t(lang, 'المتصفح لا يدعم تشغيل بث M3U8 مباشرة.', 'Your browser does not support M3U8 playback natively.'));
         }
       } else {
+        attachedPipelineUrlRef.current = effectiveUrl;
         v.src = effectiveUrl;
       }
 
@@ -2042,6 +2048,7 @@ export function NyxoPlayer({
 
     return () => {
       cancelled = true;
+      attachedPipelineUrlRef.current = '';
       v.removeEventListener('loadedmetadata', onReady);
       if (hlsRef.current) {
         hlsRef.current.destroy();
@@ -2351,19 +2358,22 @@ export function NyxoPlayer({
               }}
               onError={() => {
                 if (!effectiveUrl || effectiveSourceType !== 'video') return;
+                if (attachedPipelineUrlRef.current !== effectiveUrl) return;
                 setIsBuffering(false);
                 if (hlsRef.current) return;
                 const v = videoRef.current;
                 if (v && v.currentTime > 0) {
                   lastKnownPlaybackTimeRef.current = v.currentTime;
                 }
-                if (/^\/api\/stream\//i.test(effectiveUrl)) {
+                const erroredUrl = effectiveUrl;
+                if (/^\/api\/stream\//i.test(erroredUrl)) {
                   void refreshActiveSession({ force: true }).then((outcome) => {
+                    if (attachedPipelineUrlRef.current !== erroredUrl) return;
                     if (outcome === 'expired') {
                       shouldResumeAfterReauthRef.current = true;
                       return;
                     }
-                    const switched = onFailoverRef.current?.(effectiveUrl);
+                    const switched = onFailoverRef.current?.(erroredUrl);
                     if (switched) {
                       showOsd(t(lang, 'تعذر هذا السيرفر — جاري التبديل لمصدر بديل...', 'Server failed — switching to backup stream...'));
                     } else {
@@ -2378,7 +2388,7 @@ export function NyxoPlayer({
                   });
                   return;
                 }
-                const switched = onFailoverRef.current?.(effectiveUrl);
+                const switched = onFailoverRef.current?.(erroredUrl);
                 if (switched) {
                   showOsd(t(lang, 'تعذر هذا السيرفر — جاري التبديل لمصدر بديل...', 'Server failed — switching to backup stream...'));
                 } else if (!videoError) {
