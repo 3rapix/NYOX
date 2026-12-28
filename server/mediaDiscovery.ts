@@ -6210,6 +6210,66 @@ function evaluateStreamLanguage(
   return { allowed: true, langScore: hasSecondaryIndianDub ? 2 : 8 };
 }
 
+function detectCandidateLanguageHint(
+  rawText: string | undefined | null,
+  expectedOrigLang: string
+): { action: 'block' | 'dub' | 'orig' | 'neutral'; dubLang?: string } {
+  const txt = String(rawText || '').trim();
+  if (!txt) return { action: 'neutral' };
+  const lower = txt.toLowerCase();
+
+  // Check explicit sub/original markers
+  const saysOriginal = /\b(?:original|orig|sub|subbed|raw|japanese|jpn|ja)\b/i.test(lower);
+  const saysDub = /\b(?:dub|dubbed|vf|truefrench|vff|vfq|dual[- ]?audio|english dub|french dub|hindi dub|latino|castellano|dublado)\b/i.test(lower);
+
+  const norm = normalizeIsoLangCode(txt);
+  const explicitBlockedMatch =
+    norm !== 'und' && BLOCKED_DUB_LANGS.has(norm) && norm !== expectedOrigLang
+      ? norm
+      : (() => {
+          const langWordMap: Array<[RegExp, string]> = [
+            [/\b(?:french|français|francais|vf|truefrench|vff|vfq)\b/i, 'fr'],
+            [/\b(?:spanish|español|espanol|latino|castellano)\b/i, 'es'],
+            [/\b(?:hindi|hind)\b/i, 'hi'],
+            [/\b(?:german|deutsch)\b/i, 'de'],
+            [/\b(?:italian|italiano)\b/i, 'it'],
+            [/\b(?:portuguese|português|dublado)\b/i, 'pt'],
+            [/\b(?:russian|русский)\b/i, 'ru'],
+            [/\b(?:turkish|türkçe|turkce)\b/i, 'tr'],
+            [/\b(?:polish|polski)\b/i, 'pl'],
+            [/\b(?:tamil)\b/i, 'ta'],
+            [/\b(?:telugu)\b/i, 'te'],
+            [/\b(?:indonesian)\b/i, 'id'],
+          ];
+          for (const [re, code] of langWordMap) {
+            if (re.test(lower) && code !== expectedOrigLang) return code;
+          }
+          return '';
+        })();
+
+  if (explicitBlockedMatch && !/\b(?:multi|original|orig)\b/i.test(lower)) {
+    return { action: 'block', dubLang: explicitBlockedMatch };
+  }
+
+  const saysEnglish = norm === 'en' || /\b(?:english|eng)\b/i.test(lower);
+  if (expectedOrigLang && expectedOrigLang !== 'en' && (saysEnglish || (saysDub && !saysOriginal))) {
+    return { action: 'dub', dubLang: saysEnglish ? 'en' : undefined };
+  }
+
+  if (saysDub && !saysOriginal && expectedOrigLang !== 'en') {
+    return { action: 'dub' };
+  }
+
+  if (expectedOrigLang && norm !== 'und' && norm === expectedOrigLang) {
+    return { action: 'orig' };
+  }
+  if (/\b(?:original|orig)\b/i.test(lower) || (expectedOrigLang === 'ja' && /\b(?:sub|subbed|japanese|jpn)\b/i.test(lower))) {
+    return { action: 'orig' };
+  }
+
+  return { action: 'neutral' };
+}
+
 function cleanStreamLabel(raw: string): string {
   const cleaned = raw.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
   if (/4k|2160/i.test(cleaned)) return '4K';
@@ -6273,12 +6333,18 @@ async function verifyDirectM3u8Stream(
     let isHevcOnly = false;
 
     const masterLines = text.split(/\r?\n/).map((l) => l.trim());
-    const hlsMediaAudioLangs = masterLines
+    const hlsAudioEntries = masterLines
       .filter((l) => l.startsWith('#EXT-X-MEDIA:') && /TYPE=AUDIO/i.test(l))
       .map((l) => {
-        const m = l.match(/LANGUAGE="([^"]+)"/i);
-        return normalizeIsoLangCode(m?.[1]);
-      });
+        const langAttr = l.match(/LANGUAGE="([^"]+)"/i)?.[1] || '';
+        const nameAttr = l.match(/NAME="([^"]+)"/i)?.[1] || '';
+        const isDefault = /DEFAULT=YES/i.test(l);
+        const normLang = normalizeIsoLangCode(langAttr || nameAttr);
+        return { lang: normLang, isDefault };
+      })
+      .filter((e) => e.lang !== 'und');
+    hlsAudioEntries.sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+    const hlsMediaAudioLangs = hlsAudioEntries.map((e) => e.lang);
 
     if (text.includes('#EXT-X-STREAM-INF')) {
       const variants: Array<{ url: string; height: number; isHevc: boolean }> = [];
@@ -6405,13 +6471,15 @@ async function verifyDirectM3u8Stream(
     probeChunks.push(cleanedSeg);
 
     const info = probeBufferAudioAndVideo(Buffer.concat(probeChunks));
-    if (info.audioLangs.length > 0) {
+    const probedHasExplicitLang = info.audioLangs.some((l) => l !== 'und');
+    const manifestHasExplicitLang = probedAudioLangs.some((l) => l !== 'und');
+    if (info.audioLangs.length > 0 && (probedHasExplicitLang || !manifestHasExplicitLang)) {
       probedAudioLangs = info.audioLangs;
     }
     if (info.videoCodec === 'hevc' || info.videoCodec === 'h265' || info.videoCodec === 'av1') {
       isHevcOnly = true;
     }
-    if (info.videoHeight > 0 && resolutionScore <= 720) {
+    if (info.videoHeight > 0 && (resolutionScore <= 720 || info.videoHeight > resolutionScore)) {
       resolutionScore = info.videoHeight;
       qualityLabel =
         info.videoHeight >= 2160
@@ -6681,8 +6749,13 @@ async function fetchVidZeeDirectHlsStreams(params: {
   if (validCandidates.length === 0) return [];
 
   const verifiedList = await Promise.all(
-    validCandidates.map(async ({ dec }) => {
+    validCandidates.map(async ({ srv, dec }) => {
       const ref = dec.headers?.Referer || dec.headers?.referer || 'https://player.vidzee.wtf/';
+      const hint = detectCandidateLanguageHint(
+        [srv, dec.language].filter(Boolean).join(' '),
+        expectedOrigLang
+      );
+      if (hint.action === 'block') return null;
       const v = await verifyDirectM3u8Stream(
         { label: '720p', rawUrl: dec.url },
         ref,
@@ -6690,8 +6763,16 @@ async function fetchVidZeeDirectHlsStreams(params: {
         mediaType
       );
       if (!v) return null;
+      const isEnglishKeyDub = srv === 'v6:English' && Boolean(expectedOrigLang) && expectedOrigLang !== 'en';
+      const isDub = hint.action === 'dub' || isEnglishKeyDub;
+      const adjustedLangScore = isDub
+        ? Math.min(v.langScore, -10)
+        : hint.action === 'orig' && v.langScore >= 0
+        ? Math.max(v.langScore, 24)
+        : v.langScore;
       return {
         ...v,
+        langScore: adjustedLangScore,
         referer: ref,
       };
     })
@@ -6711,6 +6792,7 @@ async function fetchVidZeeDirectHlsStreams(params: {
     latencyMs: item.latencyMs,
     resolutionScore: item.resolutionScore,
     langScore: item.langScore,
+    isHevcOnly: item.isHevcOnly,
   }));
 }
 
@@ -7075,8 +7157,8 @@ async function fetchVidNestDirectHlsStreams(params: {
 
   const specs: EndpointSpec[] = [];
 
-  if (mediaType === 'anime' && anilistId) {
-    const ep = anilistEpisode || episodeNumber || 1;
+  if ((mediaType === 'anime' || (mediaType === 'movie' && expectedOrigLang === 'ja')) && anilistId) {
+    const ep = anilistEpisode || (mediaType === 'movie' ? 1 : episodeNumber || 1);
     specs.push(
       {
         url: `${cfg.apiOrigin}/hianime/anime/${anilistId}/${ep}/sub/hd-1`,
@@ -7166,6 +7248,7 @@ async function fetchVidNestDirectHlsStreams(params: {
     label: string;
     providerTag: string;
     isDubFallback?: boolean;
+    isOrigHint?: boolean;
     streamKind?: 'hls' | 'mp4';
     codecHint?: string;
     omitUa?: boolean;
@@ -7197,8 +7280,13 @@ async function fetchVidNestDirectHlsStreams(params: {
           topCustomHeaders?.Referer ||
           topCustomHeaders?.referer ||
           spec.defaultRef;
+        const decSubOrDub = String(dec?.metadata?.subOrDub || '').trim().toLowerCase();
+        const topLangHint = detectCandidateLanguageHint(
+          [dec?.language, dec?.lang, decSubOrDub].filter(Boolean).join(' '),
+          expectedOrigLang
+        );
 
-        if (typeof dec.url === 'string' && dec.url.startsWith('http')) {
+        if (typeof dec.url === 'string' && dec.url.startsWith('http') && topLangHint.action !== 'block') {
           const isMp4Url = /\.mp4(\?|$)/i.test(dec.url) || dec?.type === 'mp4';
           extractedUrls.push({
             rawUrl: dec.url,
@@ -7206,7 +7294,8 @@ async function fetchVidNestDirectHlsStreams(params: {
             customHeaders: topCustomHeaders,
             label: String(dec.quality || '720p'),
             providerTag: spec.providerTag,
-            isDubFallback: spec.isDubFallback,
+            isDubFallback: Boolean(spec.isDubFallback || topLangHint.action === 'dub'),
+            isOrigHint: Boolean(!spec.isDubFallback && topLangHint.action === 'orig'),
             streamKind: isMp4Url ? 'mp4' : 'hls',
           });
         }
@@ -7218,15 +7307,13 @@ async function fetchVidNestDirectHlsStreams(params: {
         for (const src of arrayCandidates) {
           const u = src?.url || src?.file;
           if (typeof u !== 'string' || !u.startsWith('http')) continue;
-          const srcLangRaw = String(src?.language || '');
-          const srcLangNorm = normalizeIsoLangCode(srcLangRaw);
-          if (
-            srcLangRaw &&
-            !/original/i.test(srcLangRaw) &&
-            srcLangNorm !== 'und' &&
-            BLOCKED_DUB_LANGS.has(srcLangNorm) &&
-            srcLangNorm !== expectedOrigLang
-          ) {
+          const srcHint = detectCandidateLanguageHint(
+            [src?.language, src?.lang, src?.audio, src?.label, src?.name, src?.title, decSubOrDub]
+              .filter(Boolean)
+              .join(' '),
+            expectedOrigLang
+          );
+          if (srcHint.action === 'block') {
             continue;
           }
           const srcHeaders =
@@ -7241,7 +7328,8 @@ async function fetchVidNestDirectHlsStreams(params: {
             customHeaders: srcHeaders,
             label: String(src?.quality || src?.label || '720p'),
             providerTag: spec.providerTag,
-            isDubFallback: spec.isDubFallback,
+            isDubFallback: Boolean(spec.isDubFallback || srcHint.action === 'dub'),
+            isOrigHint: Boolean(!spec.isDubFallback && srcHint.action === 'orig'),
             streamKind: isMp4Url ? 'mp4' : 'hls',
             codecHint: String(src?.codecName || src?.codec || ''),
           });
@@ -7330,7 +7418,11 @@ async function fetchVidNestDirectHlsStreams(params: {
           qualityLabel: vm.qualityLabel,
           latencyMs: vm.latencyMs,
           resolutionScore: vm.resolutionScore,
-          langScore: cand.isDubFallback ? Math.min(vm.langScore, -10) : vm.langScore,
+          langScore: cand.isDubFallback
+            ? Math.min(vm.langScore, -10)
+            : cand.isOrigHint && vm.langScore >= 0
+            ? Math.max(vm.langScore, 24)
+            : vm.langScore,
           isHevcOnly: vm.isHevcOnly,
           referer: vm.referer,
           omitUa: vm.omitUa,
@@ -7368,7 +7460,11 @@ async function fetchVidNestDirectHlsStreams(params: {
         omitUa: false,
         kind: 'hls' as const,
         providerTag: cand.providerTag,
-        langScore: cand.isDubFallback ? Math.min(v.langScore, -10) : v.langScore,
+        langScore: cand.isDubFallback
+          ? Math.min(v.langScore, -10)
+          : cand.isOrigHint && v.langScore >= 0
+          ? Math.max(v.langScore, 24)
+          : v.langScore,
       };
     })
   );
@@ -7812,18 +7908,24 @@ export function mergeVerifiedDirectStreams(
   }
   if (deduped.length === 0) return [];
 
+  const getLangTier = (score?: number): number => {
+    const s = score ?? 10;
+    if (s < 0) return 0; // Dub fallback — never outrank original/undetermined audio
+    if (s >= 20) return 2; // Confirmed original language
+    return 1; // Undetermined / clean audio
+  };
+
   deduped.sort((a, b) => {
+    // Original language beats undetermined, and both ALWAYS beat confirmed dubs regardless of resolution
+    const tierDiff = getLangTier(b.langScore) - getLangTier(a.langScore);
+    if (tierDiff !== 0) return tierDiff;
     // Universally browser-playable H.264 streams beat HEVC-only streams
     const hevcA = a.isHevcOnly ? 1 : 0;
     const hevcB = b.isHevcOnly ? 1 : 0;
     if (hevcA !== hevcB) return hevcA - hevcB;
-    // Highest known resolution ranks first among playable streams
+    // Highest known resolution ranks first within the same language tier
     const resDiff = (b.resolutionScore || 0) - (a.resolutionScore || 0);
     if (resDiff !== 0) return resDiff;
-    // Original / undetermined language streams beat English dub fallbacks at equal resolution
-    const origA = (a.langScore ?? 10) >= 0 ? 1 : 0;
-    const origB = (b.langScore ?? 10) >= 0 ? 1 : 0;
-    if (origB !== origA) return origB - origA;
     const cleanLangA = (a.langScore ?? 10) <= 2 ? 0 : 1;
     const cleanLangB = (b.langScore ?? 10) <= 2 ? 0 : 1;
     if (cleanLangB !== cleanLangA) return cleanLangB - cleanLangA;
@@ -7833,7 +7935,7 @@ export function mergeVerifiedDirectStreams(
     return (a.latencyMs || 9999) - (b.latencyMs || 9999);
   });
 
-  return deduped.slice(0, 6).map(({ resolutionScore: _r, langScore, isHevcOnly: _h, ...item }, idx) => {
+  return deduped.slice(0, 12).map(({ resolutionScore: _r, langScore, isHevcOnly: _h, ...item }, idx) => {
     const qualPart = item.title.split('·')[1]?.trim() || 'HD';
     const isDubFallback = (langScore ?? 0) < 0;
     return {
@@ -8236,7 +8338,20 @@ async function _findWatchSourcesForEpisodeWithMeta(
     if (!imdbId && resolved.imdbId) imdbId = resolved.imdbId;
   }
 
-  if (mediaType === 'anime' && !resolvedAnilistId) {
+  const expectedOrigLang = isArabic
+    ? 'ar'
+    : await resolveExpectedOriginalLanguage({
+        explicitLang: params.originalLanguage,
+        mediaType,
+        imdbId,
+        tmdbId,
+      });
+
+  if (
+    !isArabic &&
+    !resolvedAnilistId &&
+    (mediaType === 'anime' || (mediaType === 'movie' && expectedOrigLang === 'ja'))
+  ) {
     const fribb = await lookupAnimeTmdbFromFribb({
       imdbId,
       tmdbId,
@@ -8249,15 +8364,6 @@ async function _findWatchSourcesForEpisodeWithMeta(
       if (al?.id) resolvedAnilistId = al.id;
     }
   }
-
-  const expectedOrigLang = isArabic
-    ? 'ar'
-    : await resolveExpectedOriginalLanguage({
-        explicitLang: params.originalLanguage,
-        mediaType,
-        imdbId,
-        tmdbId,
-      });
 
   if (isArabic || expectedOrigLang === 'ar') {
     return searchArabicUpstreamSources({

@@ -48,6 +48,45 @@ describe('mergeVerifiedDirectStreams (resolution-first ranking)', () => {
     expect(ranked[1].title).toBe('مصدر بديل 1 · 720p');
     expect(ranked[2].title).toBe('مصدر بديل 2 · 480p');
   });
+
+  it('ranks confirmed original audio ahead of undetermined and dubs even when the dub is higher resolution', () => {
+    const ranked = mergeVerifiedDirectStreams([
+      makeVideoSource('/api/stream/hls?url=https%3A%2F%2Fa.example%2Fd1080.m3u8', '1080p', {
+        resolutionScore: 1080,
+        langScore: -10,
+      }),
+      makeVideoSource('/api/stream/hls?url=https%3A%2F%2Fb.example%2Fund1080.m3u8', '1080p', {
+        resolutionScore: 1080,
+        langScore: 15,
+      }),
+      makeVideoSource('/api/stream/hls?url=https%3A%2F%2Fc.example%2Fja720.m3u8', '720p', {
+        resolutionScore: 720,
+        langScore: 30,
+      }),
+      makeVideoSource('/api/stream/hls?url=https%3A%2F%2Fd.example%2Fja4k.m3u8', '4K', {
+        resolutionScore: 2160,
+        langScore: 30,
+      }),
+    ]);
+
+    expect(ranked[0].url).toContain('ja4k.m3u8');
+    expect(ranked[0].title).toBe('المصدر الأفضل · 4K');
+    expect(ranked[1].url).toContain('ja720.m3u8');
+    expect(ranked[2].url).toContain('und1080.m3u8');
+    expect(ranked[3].url).toContain('d1080.m3u8');
+    expect(ranked[3].title).toContain('دبلجة إنجليزية');
+  });
+
+  it('keeps up to 12 distinct verified sources instead of capping at 6', () => {
+    const many = Array.from({ length: 14 }, (_, i) =>
+      makeVideoSource(`/api/stream/hls?url=https%3A%2F%2Fcdn.example%2Fs${i}.m3u8`, '1080p', {
+        resolutionScore: 1080,
+        langScore: 10,
+      })
+    );
+    const ranked = mergeVerifiedDirectStreams(many);
+    expect(ranked).toHaveLength(12);
+  });
 });
 
 describe('findWatchSourcesWithStatus (caching, retry, upstream failure distinction)', () => {
