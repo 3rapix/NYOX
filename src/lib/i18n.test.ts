@@ -47,6 +47,12 @@ describe('i18n translation leak prevention', () => {
     expect(translateSubtitleMetaToken('مصدر بديل · 720p (دبلجة إنجليزية)', 'en')).toBe(
       'Backup Source · 720p (English Dub)'
     );
+    expect(translateSubtitleMetaToken('مصدر بديل 2 · 1080p (دبلجة إنجليزية)', 'en')).toBe(
+      'Backup Source 2 · 1080p (English Dub)'
+    );
+    expect(translateSubtitleMetaToken('المصدر الأفضل · 720p (تصوير سينما)', 'en')).toBe(
+      'Best Source · 720p (CAM)'
+    );
     expect(translateSubtitleMetaToken('ترجمة موثّقة #2', 'en')).toBe(
       'Verified Subtitle #2'
     );

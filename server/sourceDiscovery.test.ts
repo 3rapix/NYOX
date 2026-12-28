@@ -87,6 +87,26 @@ describe('mergeVerifiedDirectStreams (resolution-first ranking)', () => {
     const ranked = mergeVerifiedDirectStreams(many);
     expect(ranked).toHaveLength(12);
   });
+
+  it('ranks clean digital releases ahead of CAM recordings within the same language tier', () => {
+    const ranked = mergeVerifiedDirectStreams([
+      {
+        ...makeVideoSource('/api/stream/hls?url=https%3A%2F%2Fcdn.example%2Fcam1080.m3u8', '1080p', {
+          resolutionScore: 1080,
+          langScore: 30,
+        }),
+        isCamRelease: true,
+      },
+      makeVideoSource('/api/stream/hls?url=https%3A%2F%2Fcdn.example%2Fclean720.m3u8', '720p', {
+        resolutionScore: 720,
+        langScore: 30,
+      }),
+    ]);
+
+    expect(ranked[0].url).toContain('clean720.m3u8');
+    expect(ranked[1].url).toContain('cam1080.m3u8');
+    expect(ranked[1].title).toContain('تصوير سينما');
+  });
 });
 
 describe('findWatchSourcesWithStatus (caching, retry, upstream failure distinction)', () => {

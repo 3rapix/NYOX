@@ -296,20 +296,25 @@ export function translateSubtitleMetaToken(
     if (exactMap[val]) return exactMap[val];
     const verifiedNum = val.match(/^ترجمة موثّقة\s*#(\d+)$/);
     if (verifiedNum) return `Verified Subtitle #${verifiedNum[1]}`;
+    const replaceSourceTags = (text: string) =>
+      text
+        .replace(/\(دبلجة إنجليزية\)/g, '(English Dub)')
+        .replace(/\(تصوير سينما\)/g, '(CAM)');
     const bestSrc = val.match(/^المصدر الأفضل\s*·\s*(.+)$/);
     if (bestSrc) {
-      return `Best Source · ${bestSrc[1].replace('(دبلجة إنجليزية)', '(English Dub)')}`;
+      return `Best Source · ${replaceSourceTags(bestSrc[1])}`;
     }
-    const backupSrc = val.match(/^مصدر بديل\s*·\s*(.+)$/);
+    const backupSrc = val.match(/^مصدر بديل(?:\s+(\d+))?\s*·\s*(.+)$/);
     if (backupSrc) {
-      return `Backup Source · ${backupSrc[1].replace('(دبلجة إنجليزية)', '(English Dub)')}`;
+      const num = backupSrc[1] ? ` ${backupSrc[1]}` : '';
+      return `Backup Source${num} · ${replaceSourceTags(backupSrc[2])}`;
     }
     const arabicSrc = val.match(/^المصدر العربي\s*·\s*(.+)$/);
     if (arabicSrc) {
-      return `Arabic Source · ${arabicSrc[1]}`;
+      return `Arabic Source · ${replaceSourceTags(arabicSrc[1])}`;
     }
     if (ARABIC_CHAR_RE.test(val)) {
-      return val.replace(/\(دبلجة إنجليزية\)/g, '(English Dub)');
+      return replaceSourceTags(val);
     }
     return val;
   }

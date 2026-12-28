@@ -6270,6 +6270,14 @@ function detectCandidateLanguageHint(
   return { action: 'neutral' };
 }
 
+function isCamReleaseHint(rawText: string | undefined | null): boolean {
+  const txt = String(rawText || '').trim();
+  if (!txt) return false;
+  return /\b(?:cam|hdcam|camrip|hd-?ts|telesync|hd-?tc|telecine|screener|dvdscr|workprint|r5)\b/i.test(
+    txt
+  );
+}
+
 function cleanStreamLabel(raw: string): string {
   const cleaned = raw.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
   if (/4k|2160/i.test(cleaned)) return '4K';
@@ -6770,9 +6778,11 @@ async function fetchVidZeeDirectHlsStreams(params: {
         : hint.action === 'orig' && v.langScore >= 0
         ? Math.max(v.langScore, 24)
         : v.langScore;
+      const isCamRelease = isCamReleaseHint([srv, dec.language, dec.url].filter(Boolean).join(' '));
       return {
         ...v,
         langScore: adjustedLangScore,
+        isCamRelease,
         referer: ref,
       };
     })
@@ -6793,6 +6803,7 @@ async function fetchVidZeeDirectHlsStreams(params: {
     resolutionScore: item.resolutionScore,
     langScore: item.langScore,
     isHevcOnly: item.isHevcOnly,
+    isCamRelease: item.isCamRelease,
   }));
 }
 
@@ -7249,6 +7260,7 @@ async function fetchVidNestDirectHlsStreams(params: {
     providerTag: string;
     isDubFallback?: boolean;
     isOrigHint?: boolean;
+    isCamRelease?: boolean;
     streamKind?: 'hls' | 'mp4';
     codecHint?: string;
     omitUa?: boolean;
@@ -7265,7 +7277,7 @@ async function fetchVidNestDirectHlsStreams(params: {
       try {
         const nonce = randomBytes(16).toString('base64url');
         const reqUrl = `${spec.url}${spec.url.includes('?') ? '&' : '?'}_n=${encodeURIComponent(nonce)}`;
-        const json = await fetchJsonWithRetry(reqUrl, vidnestHeaders, 4200);
+        const json = await fetchJsonWithRetry(reqUrl, vidnestHeaders, 6500);
         if (json && json.v === 2) anyRawResponseOk = true;
         const dec = decryptVidNestPayload(json, cfg.secret);
         if (!dec) return;
@@ -7296,6 +7308,7 @@ async function fetchVidNestDirectHlsStreams(params: {
             providerTag: spec.providerTag,
             isDubFallback: Boolean(spec.isDubFallback || topLangHint.action === 'dub'),
             isOrigHint: Boolean(!spec.isDubFallback && topLangHint.action === 'orig'),
+            isCamRelease: isCamReleaseHint([dec.quality, dec.title, dec.url].filter(Boolean).join(' ')),
             streamKind: isMp4Url ? 'mp4' : 'hls',
           });
         }
@@ -7330,6 +7343,9 @@ async function fetchVidNestDirectHlsStreams(params: {
             providerTag: spec.providerTag,
             isDubFallback: Boolean(spec.isDubFallback || srcHint.action === 'dub'),
             isOrigHint: Boolean(!spec.isDubFallback && srcHint.action === 'orig'),
+            isCamRelease: isCamReleaseHint(
+              [src?.quality, src?.label, src?.name, src?.title, u].filter(Boolean).join(' ')
+            ),
             streamKind: isMp4Url ? 'mp4' : 'hls',
             codecHint: String(src?.codecName || src?.codec || ''),
           });
@@ -7424,6 +7440,7 @@ async function fetchVidNestDirectHlsStreams(params: {
             ? Math.max(vm.langScore, 24)
             : vm.langScore,
           isHevcOnly: vm.isHevcOnly,
+          isCamRelease: Boolean(cand.isCamRelease),
           referer: vm.referer,
           omitUa: vm.omitUa,
           kind: 'mp4' as const,
@@ -7460,6 +7477,7 @@ async function fetchVidNestDirectHlsStreams(params: {
         omitUa: false,
         kind: 'hls' as const,
         providerTag: cand.providerTag,
+        isCamRelease: Boolean(cand.isCamRelease),
         langScore: cand.isDubFallback
           ? Math.min(v.langScore, -10)
           : cand.isOrigHint && v.langScore >= 0
@@ -7482,6 +7500,7 @@ async function fetchVidNestDirectHlsStreams(params: {
     resolutionScore: item.resolutionScore,
     langScore: item.langScore,
     isHevcOnly: item.isHevcOnly,
+    isCamRelease: item.isCamRelease,
   }));
 }
 
@@ -7894,11 +7913,25 @@ async function findArabicLarozaHlsSources(params: {
 }
 
 export function mergeVerifiedDirectStreams(
-  streams: Array<WebSourceLink & { resolutionScore?: number; langScore?: number; isHevcOnly?: boolean }>
+  streams: Array<
+    WebSourceLink & {
+      resolutionScore?: number;
+      langScore?: number;
+      isHevcOnly?: boolean;
+      isCamRelease?: boolean;
+    }
+  >
 ): WebSourceLink[] {
   if (streams.length === 0) return [];
 
-  const deduped: Array<WebSourceLink & { resolutionScore?: number; langScore?: number; isHevcOnly?: boolean }> = [];
+  const deduped: Array<
+    WebSourceLink & {
+      resolutionScore?: number;
+      langScore?: number;
+      isHevcOnly?: boolean;
+      isCamRelease?: boolean;
+    }
+  > = [];
   const seenUrls = new Set<string>();
   for (const s of streams) {
     if (s.sourceType !== 'video' || !s.url) continue;
@@ -7919,6 +7952,10 @@ export function mergeVerifiedDirectStreams(
     // Original language beats undetermined, and both ALWAYS beat confirmed dubs regardless of resolution
     const tierDiff = getLangTier(b.langScore) - getLangTier(a.langScore);
     if (tierDiff !== 0) return tierDiff;
+    // Clean digital releases always beat CAM/theater recordings within the same language tier
+    const camA = a.isCamRelease ? 1 : 0;
+    const camB = b.isCamRelease ? 1 : 0;
+    if (camA !== camB) return camA - camB;
     // Universally browser-playable H.264 streams beat HEVC-only streams
     const hevcA = a.isHevcOnly ? 1 : 0;
     const hevcB = b.isHevcOnly ? 1 : 0;
@@ -7935,22 +7972,25 @@ export function mergeVerifiedDirectStreams(
     return (a.latencyMs || 9999) - (b.latencyMs || 9999);
   });
 
-  return deduped.slice(0, 12).map(({ resolutionScore: _r, langScore, isHevcOnly: _h, ...item }, idx) => {
-    const qualPart = item.title.split('·')[1]?.trim() || 'HD';
-    const isDubFallback = (langScore ?? 0) < 0;
-    return {
-      ...item,
-      isBackup: idx > 0,
-      title:
-        idx === 0
-          ? isDubFallback
-            ? `المصدر الأفضل · ${qualPart} (دبلجة إنجليزية)`
-            : `المصدر الأفضل · ${qualPart}`
-          : isDubFallback
-          ? `مصدر بديل ${idx} · ${qualPart} (دبلجة إنجليزية)`
-          : `مصدر بديل ${idx} · ${qualPart}`,
-    };
-  });
+  return deduped
+    .slice(0, 12)
+    .map(
+      ({ resolutionScore: _r, langScore, isHevcOnly: _h, isCamRelease, ...item }, idx) => {
+        const qualPart = item.title.split('·')[1]?.trim() || 'HD';
+        const tags: string[] = [];
+        if ((langScore ?? 0) < 0) tags.push('(دبلجة إنجليزية)');
+        if (isCamRelease) tags.push('(تصوير سينما)');
+        const tagSuffix = tags.length > 0 ? ` ${tags.join(' ')}` : '';
+        return {
+          ...item,
+          isBackup: idx > 0,
+          title:
+            idx === 0
+              ? `المصدر الأفضل · ${qualPart}${tagSuffix}`
+              : `مصدر بديل ${idx} · ${qualPart}${tagSuffix}`,
+        };
+      }
+    );
 }
 
 export interface FindWatchSourcesParams {
