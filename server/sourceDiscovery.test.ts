@@ -3,9 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildMySeedSearchVariants,
   clearTitleSourcesCacheForTest,
+  evaluateMovieDuration,
+  evaluateStreamLanguage,
   extractLarozaVideoCardsFromHtml,
   findSubtitlesForMedia,
   findWatchSourcesWithStatus,
+  isMoviePayloadMismatched,
   isStrictArabicWorkMatch,
   mergeVerifiedDirectStreams,
   type FindWatchSourcesParams,
@@ -106,6 +109,76 @@ describe('mergeVerifiedDirectStreams (resolution-first ranking)', () => {
     expect(ranked[0].url).toContain('clean720.m3u8');
     expect(ranked[1].url).toContain('cam1080.m3u8');
     expect(ranked[1].title).toContain('تصوير سينما');
+  });
+
+  it('retains multi-audio, low-res, and other-language dubs while keeping original/clean on top', () => {
+    const frDub = evaluateStreamLanguage(['fr'], 'en');
+    expect(frDub.allowed).toBe(true);
+    expect(frDub.langScore).toBe(-50);
+    expect(frDub.dubLang).toBe('fr');
+
+    const multiWithOrig = evaluateStreamLanguage(['fr', 'en'], 'en');
+    expect(multiWithOrig.allowed).toBe(true);
+    expect(multiWithOrig.langScore).toBe(18);
+
+    const dualEnEs = evaluateStreamLanguage(['en', 'es'], 'ja');
+    expect(dualEnEs.allowed).toBe(true);
+    expect(dualEnEs.langScore).toBe(-10);
+
+    const ranked = mergeVerifiedDirectStreams([
+      {
+        ...makeVideoSource('/api/stream/hls?url=https%3A%2F%2Fcdn.example%2Ffr1080.m3u8', '1080p', {
+          resolutionScore: 1080,
+          langScore: frDub.langScore,
+        }),
+        dubLang: frDub.dubLang,
+      },
+      makeVideoSource('/api/stream/hls?url=https%3A%2F%2Fcdn.example%2Fmulti720.m3u8', '720p', {
+        resolutionScore: 720,
+        langScore: multiWithOrig.langScore,
+      }),
+      makeVideoSource('/api/stream/hls?url=https%3A%2F%2Fcdn.example%2Forig480.m3u8', '480p', {
+        resolutionScore: 480,
+        langScore: 30,
+      }),
+      makeVideoSource('/api/stream/hls?url=https%3A%2F%2Fcdn.example%2Fendub1080.m3u8', '1080p', {
+        resolutionScore: 1080,
+        langScore: -10,
+      }),
+    ]);
+
+    expect(ranked).toHaveLength(4);
+    expect(ranked[0].url).toContain('orig480.m3u8');
+    expect(ranked[1].url).toContain('multi720.m3u8');
+    expect(ranked[2].url).toContain('endub1080.m3u8');
+    expect(ranked[2].title).toContain('دبلجة إنجليزية');
+    expect(ranked[3].url).toContain('fr1080.m3u8');
+    expect(ranked[3].title).toContain('دبلجة فرنسية');
+  });
+
+  it('rejects mismatched movie titles, years, and durations while allowing valid cuts', () => {
+    const pawnMeta = {
+      titles: ['Pawn Sacrifice'],
+      year: 2015,
+      runtimeSeconds: 115 * 60,
+    };
+
+    expect(isMoviePayloadMismatched('Friday Night Lights', 2004, pawnMeta)).toBe(true);
+    expect(isMoviePayloadMismatched('The Blind Side', undefined, pawnMeta)).toBe(true);
+    expect(isMoviePayloadMismatched('Pawn Sacrifice (2014)', 2014, pawnMeta)).toBe(false);
+    expect(isMoviePayloadMismatched('Server 1 · 720p HD', undefined, pawnMeta)).toBe(false);
+    expect(isMoviePayloadMismatched('English Dub 1080p', undefined, pawnMeta)).toBe(false);
+
+    expect(evaluateMovieDuration(520, pawnMeta.runtimeSeconds, true).allowed).toBe(false);
+    expect(evaluateMovieDuration(4000, pawnMeta.runtimeSeconds, true).allowed).toBe(false);
+    expect(evaluateMovieDuration(6900, pawnMeta.runtimeSeconds, true)).toEqual({
+      allowed: true,
+      mismatchWarning: false,
+    });
+    expect(evaluateMovieDuration(5800, pawnMeta.runtimeSeconds, true)).toEqual({
+      allowed: true,
+      mismatchWarning: true,
+    });
   });
 });
 

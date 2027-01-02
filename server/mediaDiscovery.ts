@@ -6162,10 +6162,184 @@ function isDurationMismatchedForEpisode(mediaType: MediaType, durationSeconds: n
   return false;
 }
 
-function evaluateStreamLanguage(
+interface ExpectedMovieMeta {
+  titles: string[];
+  year: number;
+  runtimeSeconds: number;
+}
+
+const movieMetaCache = new Map<string, { meta: ExpectedMovieMeta | null; expiresAt: number }>();
+
+const GENERIC_STREAM_LABEL_RE =
+  /^(?:server|srv|source|backup|auto|hd|fhd|uhd|4k|sd|cam|hdcam|hls|mp4|m3u8|sub|subbed|dub|dubbed|eng|english|french|spanish|hindi|arabic|german|italian|portuguese|russian|turkish|japanese|original|default|main|primary|vip|fast|direct|vidlink|flixhq|vidzee|vidnest|hollymoviehd|rogflix|yflix|ophim|primesrc|allmovies|voe|stream|player|track|audio|lang|multi|dual|\d{3,4}p|\d+k|v\d+)[\s\d._:-]*$/i;
+
+const STREAM_NOISE_TOKENS = new Set([
+  '1080p', '720p', '480p', '360p', '240p', '2160p', '4k', 'uhd', 'fhd', 'hd', 'sd',
+  'cam', 'hdcam', 'camrip', 'hdts', 'ts', 'tc', 'telecine', 'telesync', 'screener',
+  'web', 'dl', 'webdl', 'webrip', 'bluray', 'brrip', 'hdrip', 'dvdrip', 'remux',
+  'x264', 'x265', 'h264', 'h265', 'hevc', 'avc', 'av1', 'aac', 'ac3', 'eac3', 'dts',
+  'hls', 'mp4', 'mkv', 'm3u8', 'sub', 'subbed', 'dub', 'dubbed', 'multi', 'dual',
+  'audio', 'lang', 'eng', 'english', 'french', 'spanish', 'hindi', 'arabic', 'german',
+  'italian', 'portuguese', 'russian', 'turkish', 'japanese', 'jpn', 'original', 'orig',
+  'server', 'source', 'backup', 'primary', 'main', 'auto', 'default', 'fast', 'vip',
+  'stream', 'player', 'vidlink', 'flixhq', 'vidzee', 'vidnest', 'hollymoviehd',
+  'rogflix', 'yflix', 'ophim', 'primesrc', 'allmovies', 'voe', 's1', 's2', 's3', 's4',
+]);
+
+function extractCleanMovieTitleTokens(raw: string): string[] {
+  return tokenizeTitleWords(
+    raw
+      .replace(/\.(?:mp4|mkv|avi|m3u8|webm)\b/gi, ' ')
+      .replace(/\b(?:19|20)\d{2}\b/g, ' ')
+      .replace(/[._-]+/g, ' ')
+  ).filter((tok) => !STREAM_NOISE_TOKENS.has(tok) && !/^\d+$/.test(tok));
+}
+
+export function isMoviePayloadMismatched(
+  rawTitle: string | undefined | null,
+  rawYear: string | number | undefined | null,
+  expectedMeta?: ExpectedMovieMeta | null
+): boolean {
+  if (!expectedMeta) return false;
+
+  if (rawYear !== undefined && rawYear !== null && rawYear !== '' && expectedMeta.year > 1900) {
+    const yearMatch = String(rawYear).match(/\b((?:19|20)\d{2})\b/);
+    if (yearMatch) {
+      const candYear = parseInt(yearMatch[1], 10);
+      if (candYear > 1900 && Math.abs(candYear - expectedMeta.year) > 2) {
+        return true;
+      }
+    }
+  }
+
+  const trimmedTitle = String(rawTitle || '').trim();
+  if (!trimmedTitle || trimmedTitle.length < 3 || GENERIC_STREAM_LABEL_RE.test(trimmedTitle)) {
+    return false;
+  }
+  const candTokens = extractCleanMovieTitleTokens(trimmedTitle);
+  if (candTokens.length < 2) return false;
+
+  const expectedTokenSets = expectedMeta.titles
+    .map((t) => extractCleanMovieTitleTokens(t))
+    .filter((toks) => toks.length >= 2);
+  if (expectedTokenSets.length === 0) return false;
+
+  const candNorm = candTokens.join(' ');
+  for (const expTokens of expectedTokenSets) {
+    const expNorm = expTokens.join(' ');
+    if (candNorm.includes(expNorm) || expNorm.includes(candNorm)) return false;
+    const expSet = new Set(expTokens);
+    const hasOverlap = candTokens.some((tok) => expSet.has(tok));
+    if (hasOverlap) return false;
+  }
+  return true;
+}
+
+export function evaluateMovieDuration(
+  actualDurationSeconds: number,
+  expectedRuntimeSeconds: number,
+  isCompleteVod: boolean
+): { allowed: boolean; mismatchWarning: boolean } {
+  if (!expectedRuntimeSeconds || expectedRuntimeSeconds < 2400) {
+    return { allowed: true, mismatchWarning: false };
+  }
+  if (!actualDurationSeconds || actualDurationSeconds <= 0) {
+    return { allowed: true, mismatchWarning: false };
+  }
+  if (!isCompleteVod && actualDurationSeconds < expectedRuntimeSeconds * 0.75) {
+    return { allowed: true, mismatchWarning: false };
+  }
+  // Reject obvious trailers/samples/clips returned instead of a feature film
+  if (actualDurationSeconds < 600) {
+    return { allowed: false, mismatchWarning: true };
+  }
+  const ratio = actualDurationSeconds / expectedRuntimeSeconds;
+  if (ratio < 0.75 || ratio > 1.3) {
+    return { allowed: false, mismatchWarning: true };
+  }
+  if (ratio < 0.88 || ratio > 1.15) {
+    return { allowed: true, mismatchWarning: true };
+  }
+  return { allowed: true, mismatchWarning: false };
+}
+
+async function resolveExpectedMovieMeta(params: {
+  mediaType: MediaType;
+  imdbId: string;
+  tmdbId: string;
+  title: string;
+}): Promise<ExpectedMovieMeta | null> {
+  if (params.mediaType !== 'movie') return null;
+  const cleanImdb = params.imdbId.trim();
+  const cleanTmdb = params.tmdbId.trim();
+  const cacheKey = cleanImdb.startsWith('tt')
+    ? `m:${cleanImdb}`
+    : cleanTmdb
+    ? `m:tmdb:${cleanTmdb}`
+    : '';
+  if (!cacheKey) return null;
+
+  const cached = movieMetaCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.meta;
+  }
+
+  const titles: string[] = [];
+  if (params.title.trim()) titles.push(params.title.trim());
+  let year = 0;
+  let runtimeSeconds = 0;
+
+  if (cleanTmdb && /^\d+$/.test(cleanTmdb)) {
+    const tmdbData = await fetchJsonSafe(
+      `https://api.themoviedb.org/3/movie/${encodeURIComponent(cleanTmdb)}?api_key=${encodeURIComponent(TMDB_API_KEY)}`,
+      3200
+    );
+    if (tmdbData) {
+      if (typeof tmdbData.title === 'string' && tmdbData.title.trim()) titles.push(tmdbData.title.trim());
+      if (typeof tmdbData.original_title === 'string' && tmdbData.original_title.trim()) {
+        titles.push(tmdbData.original_title.trim());
+      }
+      const y = parseInt(String(tmdbData.release_date || '').slice(0, 4), 10);
+      if (y > 1900) year = y;
+      const rt = Number(tmdbData.runtime);
+      if (rt > 0) runtimeSeconds = Math.round(rt * 60);
+    }
+  }
+
+  if (cleanImdb.startsWith('tt') && (!runtimeSeconds || !year || titles.length < 2)) {
+    const cm = await lookupCinemetaMeta(cleanImdb, true);
+    if (cm) {
+      if (typeof cm.name === 'string' && cm.name.trim()) titles.push(cm.name.trim());
+      if (!year) {
+        const y = parseInt(String(cm.releaseInfo || cm.year || '').slice(0, 4), 10);
+        if (y > 1900) year = y;
+      }
+      if (!runtimeSeconds) {
+        const rtMin = parseInt(String(cm.runtime || ''), 10);
+        if (rtMin > 0) runtimeSeconds = rtMin * 60;
+      }
+    }
+  }
+
+  const uniqueTitles = Array.from(new Set(titles));
+  const meta: ExpectedMovieMeta | null =
+    uniqueTitles.length > 0 || year > 0 || runtimeSeconds > 0
+      ? { titles: uniqueTitles, year, runtimeSeconds }
+      : null;
+
+  setBoundedMap(
+    movieMetaCache,
+    cacheKey,
+    { meta, expiresAt: Date.now() + (meta ? 30 : 5) * 60_000 },
+    400
+  );
+  return meta;
+}
+
+export function evaluateStreamLanguage(
   audioLangs: string[],
   expectedOrigLang: string
-): { allowed: boolean; langScore: number } {
+): { allowed: boolean; langScore: number; dubLang?: string } {
   if (audioLangs.length === 0) {
     return { allowed: true, langScore: 0 };
   }
@@ -6173,37 +6347,41 @@ function evaluateStreamLanguage(
   const primary = audioLangs[0];
   const explicit = audioLangs.filter((l) => l !== 'und');
 
-  if (primary !== 'und' && BLOCKED_DUB_LANGS.has(primary) && primary !== expectedOrigLang) {
-    return { allowed: false, langScore: -100 };
-  }
-
-  if (
-    explicit.length > 0 &&
-    explicit.every((l) => BLOCKED_DUB_LANGS.has(l) && l !== expectedOrigLang)
-  ) {
-    return { allowed: false, langScore: -100 };
-  }
-
-  if (expectedOrigLang && primary !== 'und' && primary !== expectedOrigLang) {
-    if (primary === 'en') {
-      // Allow clean English dub as fallback after original/undetermined audio (never block anime/series completely!)
-      if (audioLangs.some((l) => BLOCKED_DUB_LANGS.has(l) && l !== expectedOrigLang)) {
-        return { allowed: false, langScore: -100 };
-      }
-      return { allowed: true, langScore: -10 };
-    }
-    return { allowed: false, langScore: -100 };
-  }
-
+  // Best case: primary audio matches the work's original language
   if (expectedOrigLang && primary === expectedOrigLang && audioLangs.length === 1) {
     return { allowed: true, langScore: 30 };
   }
   if (expectedOrigLang && primary === expectedOrigLang) {
     return { allowed: true, langScore: 22 };
   }
+
+  // Multi-audio containing the original language as a secondary track — keep it ranked above dubs!
+  if (expectedOrigLang && explicit.includes(expectedOrigLang)) {
+    return { allowed: true, langScore: 18 };
+  }
+
   if (primary === 'und' && audioLangs.length === 1) {
     return { allowed: true, langScore: 15 };
   }
+
+  // Clean undetermined audio with secondary tracks (keep everything available for the user)
+  if (primary === 'und') {
+    const hasSecondaryIndianDub = audioLangs.some(
+      (l) => (l === 'hi' || l === 'ta' || l === 'te') && l !== expectedOrigLang
+    );
+    return { allowed: true, langScore: hasSecondaryIndianDub ? 2 : 8 };
+  }
+
+  // English dub fallback when original language isn't English — always allow even in dual-audio releases
+  if (expectedOrigLang && primary === 'en' && primary !== expectedOrigLang) {
+    return { allowed: true, langScore: -10, dubLang: 'en' };
+  }
+
+  // Other-language dub (French, Spanish, Hindi, German, etc.) — KEEP as labeled bottom-tier fallback instead of deleting!
+  if (expectedOrigLang && primary !== expectedOrigLang) {
+    return { allowed: true, langScore: -50, dubLang: primary };
+  }
+
   const hasSecondaryIndianDub = audioLangs.some(
     (l) => (l === 'hi' || l === 'ta' || l === 'te') && l !== expectedOrigLang
   );
@@ -6290,14 +6468,17 @@ async function verifyDirectM3u8Stream(
   candidate: ExtractedStreamCandidate,
   refererUrl: string,
   expectedOrigLang: string,
-  mediaType: MediaType
+  mediaType: MediaType,
+  expectedMovieMeta?: ExpectedMovieMeta | null
 ): Promise<{
   cleanUrl: string;
   qualityLabel: string;
   latencyMs: number;
   resolutionScore: number;
   langScore: number;
+  dubLang?: string;
   isHevcOnly: boolean;
+  durationMismatchWarning?: boolean;
 } | null> {
   const cleanUrl = candidate.rawUrl.split('#')[0].trim();
   if (!cleanUrl.startsWith('http')) return null;
@@ -6319,13 +6500,13 @@ async function verifyDirectM3u8Stream(
   const t0 = Date.now();
   try {
     let res = await fetch(cleanUrl, {
-      signal: AbortSignal.timeout(4800),
+      signal: AbortSignal.timeout(6500),
       headers,
     }).catch(() => null);
     if ((!res || res.status === 502 || res.status === 503) && cleanUrl.includes('workers.dev')) {
       await new Promise((r) => setTimeout(r, 200));
       res = await fetch(cleanUrl, {
-        signal: AbortSignal.timeout(4800),
+        signal: AbortSignal.timeout(6500),
         headers,
       }).catch(() => null);
     }
@@ -6388,7 +6569,7 @@ async function verifyDirectM3u8Stream(
         for (const candVar of variants.slice(0, 3)) {
           try {
             const varRes = await fetch(candVar.url, {
-              signal: AbortSignal.timeout(5000),
+              signal: AbortSignal.timeout(6500),
               headers,
             });
             if (!varRes.ok) continue;
@@ -6417,6 +6598,14 @@ async function verifyDirectM3u8Stream(
 
     const totalPlaylistDuration = sumM3u8DurationSeconds(subPlaylistText);
     if (isDurationMismatchedForEpisode(mediaType, totalPlaylistDuration)) {
+      return null;
+    }
+    const isCompleteVod = /#EXT-X-ENDLIST/i.test(subPlaylistText);
+    const movieDurEval =
+      mediaType === 'movie'
+        ? evaluateMovieDuration(totalPlaylistDuration, expectedMovieMeta?.runtimeSeconds || 0, isCompleteVod)
+        : { allowed: true, mismatchWarning: false };
+    if (!movieDurEval.allowed) {
       return null;
     }
 
@@ -6453,13 +6642,34 @@ async function verifyDirectM3u8Stream(
       }
     }
 
-    const segRes = await fetch(absSegUrl, {
-      signal: AbortSignal.timeout(4500),
+    let segRes = await fetch(absSegUrl, {
+      signal: AbortSignal.timeout(6000),
       headers: { ...headers, Range: 'bytes=0-262143' },
     }).catch(() => null);
+    if (!segRes || segRes.status === 403 || segRes.status === 405 || segRes.status === 416) {
+      segRes = await fetch(absSegUrl, {
+        signal: AbortSignal.timeout(6000),
+        headers,
+      }).catch(() => null);
+    }
     if (!segRes || (!segRes.ok && segRes.status !== 206)) return null;
 
-    const segRawBuf = Buffer.from(await segRes.arrayBuffer());
+    let segRawBuf: Buffer;
+    if (segRes.body) {
+      const reader = segRes.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      while (totalBytes < 262144) {
+        const { value, done } = await reader.read();
+        if (done || !value) break;
+        chunks.push(value);
+        totalBytes += value.length;
+      }
+      reader.cancel().catch(() => undefined);
+      segRawBuf = Buffer.concat(chunks);
+    } else {
+      segRawBuf = Buffer.from(await segRes.arrayBuffer());
+    }
     const cleanedSeg = stripSpoofedImageHeaderForProbe(segRawBuf);
     const keyMatch = subPlaylistText.match(/#EXT-X-KEY:[^\r\n]*METHOD=AES-128[^\r\n]*URI=(["'])([^"']+)\1/i);
     if (keyMatch) {
@@ -6511,7 +6721,9 @@ async function verifyDirectM3u8Stream(
       latencyMs,
       resolutionScore,
       langScore: langEval.langScore,
+      dubLang: langEval.dubLang,
       isHevcOnly,
+      durationMismatchWarning: movieDurEval.mismatchWarning,
     };
   } catch {
     return null;
@@ -6526,13 +6738,16 @@ async function verifyDirectMp4Stream(params: {
   expectedOrigLang: string;
   mediaType: MediaType;
   codecHint?: string;
+  expectedMovieMeta?: ExpectedMovieMeta | null;
 }): Promise<{
   cleanUrl: string;
   qualityLabel: string;
   latencyMs: number;
   resolutionScore: number;
   langScore: number;
+  dubLang?: string;
   isHevcOnly: boolean;
+  durationMismatchWarning?: boolean;
   omitUa: boolean;
   referer: string;
 } | null> {
@@ -6551,7 +6766,7 @@ async function verifyDirectMp4Stream(params: {
       const hdrs: Record<string, string> = { Accept: '*/*', Range: 'bytes=0-262143' };
       if (!useNoUa) hdrs['User-Agent'] = ua;
       if (refVal && refVal !== 'none') hdrs.Referer = refVal;
-      return fetch(cleanUrl, { signal: AbortSignal.timeout(5000), headers: hdrs }).catch(() => null);
+      return fetch(cleanUrl, { signal: AbortSignal.timeout(6500), headers: hdrs }).catch(() => null);
     };
 
     let res = await attemptFetch(omitUa, effectiveReferer);
@@ -6587,13 +6802,19 @@ async function verifyDirectMp4Stream(params: {
     if (probe.durationSeconds > 0 && isDurationMismatchedForEpisode(params.mediaType, probe.durationSeconds)) {
       return null;
     }
+    const movieDurEval =
+      params.mediaType === 'movie'
+        ? evaluateMovieDuration(probe.durationSeconds, params.expectedMovieMeta?.runtimeSeconds || 0, true)
+        : { allowed: true, mismatchWarning: false };
+    if (!movieDurEval.allowed) return null;
+
     const langEval = evaluateStreamLanguage(probe.audioLangs, params.expectedOrigLang);
     if (!langEval.allowed) return null;
 
     registerAllowedStreamUrl(cleanUrl);
 
     const parsedLabelRes = parseInt(params.label.replace(/\D/g, ''), 10) || 0;
-    const height = probe.videoHeight || (parsedLabelRes >= 360 ? parsedLabelRes : 720);
+    const height = probe.videoHeight || (parsedLabelRes >= 240 ? parsedLabelRes : 720);
     const qualityLabel =
       height >= 2160
         ? '4K'
@@ -6616,7 +6837,9 @@ async function verifyDirectMp4Stream(params: {
       latencyMs: Math.max(1, Date.now() - t0),
       resolutionScore: height,
       langScore: langEval.langScore,
+      dubLang: langEval.dubLang,
       isHevcOnly,
+      durationMismatchWarning: movieDurEval.mismatchWarning,
       omitUa,
       referer: effectiveReferer,
     };
@@ -6711,8 +6934,20 @@ async function fetchVidZeeDirectHlsStreams(params: {
   episodeNumber: number;
   subtitleLabel: string;
   expectedOrigLang: string;
-}): Promise<Array<WebSourceLink & { resolutionScore?: number; langScore?: number }>> {
-  const { id, mediaType, seasonNumber, episodeNumber, subtitleLabel, expectedOrigLang } = params;
+  expectedMovieMeta?: ExpectedMovieMeta | null;
+}): Promise<
+  Array<
+    WebSourceLink & {
+      resolutionScore?: number;
+      langScore?: number;
+      dubLang?: string;
+      isHevcOnly?: boolean;
+      isCamRelease?: boolean;
+      durationMismatchWarning?: boolean;
+    }
+  >
+> {
+  const { id, mediaType, seasonNumber, episodeNumber, subtitleLabel, expectedOrigLang, expectedMovieMeta } = params;
   if (!id) return [];
 
   const basePath =
@@ -6734,7 +6969,7 @@ async function fetchVidZeeDirectHlsStreams(params: {
         const json = await fetchJsonWithRetry(
           `${basePath}?s=${encodeURIComponent(srv)}&e=1`,
           vzHeaders,
-          3600
+          6000
         );
         if (!json || typeof json.c !== 'string' || json.c.length < 24) return null;
         const dec = await decryptVidZeeCiphertext(json.c, 'player.vidzee.wtf');
@@ -6763,25 +6998,34 @@ async function fetchVidZeeDirectHlsStreams(params: {
         [srv, dec.language].filter(Boolean).join(' '),
         expectedOrigLang
       );
-      if (hint.action === 'block') return null;
       const v = await verifyDirectM3u8Stream(
         { label: '720p', rawUrl: dec.url },
         ref,
         expectedOrigLang,
-        mediaType
+        mediaType,
+        expectedMovieMeta
       );
       if (!v) return null;
       const isEnglishKeyDub = srv === 'v6:English' && Boolean(expectedOrigLang) && expectedOrigLang !== 'en';
-      const isDub = hint.action === 'dub' || isEnglishKeyDub;
-      const adjustedLangScore = isDub
+      const isOtherDub = hint.action === 'block';
+      const isEnDub = hint.action === 'dub' || isEnglishKeyDub;
+      const adjustedLangScore = isOtherDub
+        ? Math.min(v.langScore, -50)
+        : isEnDub
         ? Math.min(v.langScore, -10)
         : hint.action === 'orig' && v.langScore >= 0
         ? Math.max(v.langScore, 24)
         : v.langScore;
+      const dubLang = isOtherDub
+        ? hint.dubLang || v.dubLang
+        : isEnDub
+        ? 'en'
+        : v.dubLang;
       const isCamRelease = isCamReleaseHint([srv, dec.language, dec.url].filter(Boolean).join(' '));
       return {
         ...v,
         langScore: adjustedLangScore,
+        dubLang,
         isCamRelease,
         referer: ref,
       };
@@ -6802,8 +7046,10 @@ async function fetchVidZeeDirectHlsStreams(params: {
     latencyMs: item.latencyMs,
     resolutionScore: item.resolutionScore,
     langScore: item.langScore,
+    dubLang: item.dubLang,
     isHevcOnly: item.isHevcOnly,
     isCamRelease: item.isCamRelease,
+    durationMismatchWarning: item.durationMismatchWarning,
   }));
 }
 
@@ -6814,8 +7060,19 @@ async function fetch2EmbedDirectHlsStreams(params: {
   episodeNumber: number;
   subtitleLabel: string;
   expectedOrigLang: string;
-}): Promise<Array<WebSourceLink & { resolutionScore?: number; langScore?: number }>> {
-  const { id, mediaType, seasonNumber, episodeNumber, subtitleLabel, expectedOrigLang } = params;
+  expectedMovieMeta?: ExpectedMovieMeta | null;
+}): Promise<
+  Array<
+    WebSourceLink & {
+      resolutionScore?: number;
+      langScore?: number;
+      dubLang?: string;
+      isHevcOnly?: boolean;
+      durationMismatchWarning?: boolean;
+    }
+  >
+> {
+  const { id, mediaType, seasonNumber, episodeNumber, subtitleLabel, expectedOrigLang, expectedMovieMeta } = params;
   if (!id) return [];
 
   const UA =
@@ -6829,7 +7086,7 @@ async function fetch2EmbedDirectHlsStreams(params: {
     const html = await fetchTextWithRetry(
       embedUrl,
       { 'User-Agent': UA, Referer: 'https://www.2embed.cc/' },
-      3800
+      6000
     );
     if (!html) return [];
 
@@ -6839,7 +7096,7 @@ async function fetch2EmbedDirectHlsStreams(params: {
     const swishHtml = await fetchTextWithRetry(
       swishMatch[0],
       { 'User-Agent': UA, Referer: embedUrl },
-      3500
+      5500
     );
     const frameSrcId =
       swishHtml?.match(/<iframe[^>]+src=["']([^"']+)["'][^>]+id=["']framesrc["']/i)?.[1] ||
@@ -6853,7 +7110,7 @@ async function fetch2EmbedDirectHlsStreams(params: {
     const vcdnHtml = await fetchTextWithRetry(
       vcdnUrl,
       { 'User-Agent': UA, Referer: swishMatch[0] },
-      3800
+      6000
     );
     if (!vcdnHtml) return [];
 
@@ -6862,35 +7119,42 @@ async function fetch2EmbedDirectHlsStreams(params: {
     if (!jsonMatch) return [];
 
     const linksObj = JSON.parse(jsonMatch[1]) as Record<string, string>;
-    const rawStreamPaths = [linksObj.hls4, linksObj.hls2, linksObj.hls3].filter(
-      (u): u is string => typeof u === 'string' && u.trim().length > 4
+    const rawStreamPaths = Array.from(
+      new Set(
+        [linksObj.hls4, linksObj.hls2, linksObj.hls3]
+          .filter((u): u is string => typeof u === 'string' && u.trim().length > 4)
+          .map((u) => new URL(u.trim(), 'https://2vcdn.skin/').toString())
+      )
     );
 
-    const results: Array<WebSourceLink & { resolutionScore?: number; langScore?: number }> = [];
-    for (const relOrAbs of rawStreamPaths) {
-      const absUrl = new URL(relOrAbs.trim(), 'https://2vcdn.skin/').toString();
-      const verified = await verifyDirectM3u8Stream(
-        { label: '720p', rawUrl: absUrl },
-        'https://2vcdn.skin/',
-        expectedOrigLang,
-        mediaType
-      );
-      if (!verified) continue;
-      results.push({
-        title: `مصدر مباشر · ${verified.qualityLabel}`,
-        url: buildStreamProxyUrl('hls', verified.cleanUrl, 'https://2vcdn.skin/'),
-        sourceType: 'video',
-        subtitleLabel,
-        providerName: 'NYXO Direct HLS',
-        isBackup: true,
-        supportsSubtitles: true,
-        latencyMs: verified.latencyMs,
-        resolutionScore: verified.resolutionScore,
-        langScore: verified.langScore,
-      });
-      break;
-    }
-    return results;
+    const verifiedAll = await Promise.all(
+      rawStreamPaths.map(async (absUrl) => {
+        const verified = await verifyDirectM3u8Stream(
+          { label: '720p', rawUrl: absUrl },
+          'https://2vcdn.skin/',
+          expectedOrigLang,
+          mediaType,
+          expectedMovieMeta
+        );
+        if (!verified) return null;
+        return {
+          title: `مصدر مباشر · ${verified.qualityLabel}`,
+          url: buildStreamProxyUrl('hls', verified.cleanUrl, 'https://2vcdn.skin/'),
+          sourceType: 'video' as const,
+          subtitleLabel,
+          providerName: 'NYXO Direct HLS',
+          isBackup: true,
+          supportsSubtitles: true,
+          latencyMs: verified.latencyMs,
+          resolutionScore: verified.resolutionScore,
+          langScore: verified.langScore,
+          dubLang: verified.dubLang,
+          isHevcOnly: verified.isHevcOnly,
+          durationMismatchWarning: verified.durationMismatchWarning,
+        };
+      })
+    );
+    return verifiedAll.filter((x): x is NonNullable<typeof x> => Boolean(x));
   } catch {
     return [];
   }
@@ -7135,8 +7399,20 @@ async function fetchVidNestDirectHlsStreams(params: {
   episodeNumber: number;
   subtitleLabel: string;
   expectedOrigLang: string;
+  expectedMovieMeta?: ExpectedMovieMeta | null;
   forceConfigRefresh?: boolean;
-}): Promise<Array<WebSourceLink & { resolutionScore?: number; langScore?: number; isHevcOnly?: boolean }>> {
+}): Promise<
+  Array<
+    WebSourceLink & {
+      resolutionScore?: number;
+      langScore?: number;
+      dubLang?: string;
+      isHevcOnly?: boolean;
+      isCamRelease?: boolean;
+      durationMismatchWarning?: boolean;
+    }
+  >
+> {
   const {
     tmdbId,
     anilistId,
@@ -7146,6 +7422,7 @@ async function fetchVidNestDirectHlsStreams(params: {
     episodeNumber,
     subtitleLabel,
     expectedOrigLang,
+    expectedMovieMeta,
     forceConfigRefresh = false,
   } = params;
 
@@ -7259,6 +7536,8 @@ async function fetchVidNestDirectHlsStreams(params: {
     label: string;
     providerTag: string;
     isDubFallback?: boolean;
+    isOtherDubFallback?: boolean;
+    dubLang?: string;
     isOrigHint?: boolean;
     isCamRelease?: boolean;
     streamKind?: 'hls' | 'mp4';
@@ -7286,6 +7565,30 @@ async function fetchVidNestDirectHlsStreams(params: {
           storeVidNestSubtitles(subCacheKey, dec);
         }
 
+        // Guard against providers returning a completely different movie (e.g. wrong slug/title/year)
+        if (mediaType === 'movie' && expectedMovieMeta) {
+          const payloadTitle =
+            dec?.originalTitle ||
+            dec?.original_title ||
+            dec?.title ||
+            dec?.name ||
+            dec?.metadata?.title ||
+            dec?.metadata?.name ||
+            dec?.data?.title ||
+            dec?.data?.subject?.title ||
+            '';
+          const payloadYear =
+            dec?.year ||
+            dec?.releaseYear ||
+            dec?.release_year ||
+            dec?.metadata?.year ||
+            dec?.data?.subject?.releaseDate ||
+            '';
+          if (isMoviePayloadMismatched(payloadTitle, payloadYear, expectedMovieMeta)) {
+            return;
+          }
+        }
+
         const topCustomHeaders =
           dec?.headers && typeof dec.headers === 'object' ? (dec.headers as Record<string, string>) : undefined;
         const ref =
@@ -7298,15 +7601,19 @@ async function fetchVidNestDirectHlsStreams(params: {
           expectedOrigLang
         );
 
-        if (typeof dec.url === 'string' && dec.url.startsWith('http') && topLangHint.action !== 'block') {
+        if (typeof dec.url === 'string' && dec.url.startsWith('http')) {
           const isMp4Url = /\.mp4(\?|$)/i.test(dec.url) || dec?.type === 'mp4';
+          const isOtherDub = topLangHint.action === 'block';
+          const isEnDub = Boolean(spec.isDubFallback || topLangHint.action === 'dub');
           extractedUrls.push({
             rawUrl: dec.url,
             referer: ref,
             customHeaders: topCustomHeaders,
             label: String(dec.quality || '720p'),
             providerTag: spec.providerTag,
-            isDubFallback: Boolean(spec.isDubFallback || topLangHint.action === 'dub'),
+            isDubFallback: isEnDub,
+            isOtherDubFallback: isOtherDub,
+            dubLang: isOtherDub ? topLangHint.dubLang : isEnDub ? 'en' : undefined,
             isOrigHint: Boolean(!spec.isDubFallback && topLangHint.action === 'orig'),
             isCamRelease: isCamReleaseHint([dec.quality, dec.title, dec.url].filter(Boolean).join(' ')),
             streamKind: isMp4Url ? 'mp4' : 'hls',
@@ -7320,28 +7627,34 @@ async function fetchVidNestDirectHlsStreams(params: {
         for (const src of arrayCandidates) {
           const u = src?.url || src?.file;
           if (typeof u !== 'string' || !u.startsWith('http')) continue;
+          if (mediaType === 'movie' && expectedMovieMeta) {
+            if (isMoviePayloadMismatched(src?.title || src?.name, src?.year || src?.releaseYear, expectedMovieMeta)) {
+              continue;
+            }
+          }
           const srcHint = detectCandidateLanguageHint(
             [src?.language, src?.lang, src?.audio, src?.label, src?.name, src?.title, decSubOrDub]
               .filter(Boolean)
               .join(' '),
             expectedOrigLang
           );
-          if (srcHint.action === 'block') {
-            continue;
-          }
           const srcHeaders =
             src?.headers && typeof src.headers === 'object'
               ? (src.headers as Record<string, string>)
               : topCustomHeaders;
           const srcRef = srcHeaders?.Referer || srcHeaders?.referer || ref;
           const isMp4Url = /\.mp4(\?|$)/i.test(u) || src?.type === 'mp4';
+          const isOtherDub = srcHint.action === 'block';
+          const isEnDub = Boolean(spec.isDubFallback || srcHint.action === 'dub');
           extractedUrls.push({
             rawUrl: u,
             referer: srcRef,
             customHeaders: srcHeaders,
             label: String(src?.quality || src?.label || '720p'),
             providerTag: spec.providerTag,
-            isDubFallback: Boolean(spec.isDubFallback || srcHint.action === 'dub'),
+            isDubFallback: isEnDub,
+            isOtherDubFallback: isOtherDub,
+            dubLang: isOtherDub ? srcHint.dubLang : isEnDub ? 'en' : undefined,
             isOrigHint: Boolean(!spec.isDubFallback && srcHint.action === 'orig'),
             isCamRelease: isCamReleaseHint(
               [src?.quality, src?.label, src?.name, src?.title, u].filter(Boolean).join(' ')
@@ -7361,6 +7674,7 @@ async function fetchVidNestDirectHlsStreams(params: {
             label: '1080p',
             providerTag: spec.providerTag,
             isDubFallback: spec.isDubFallback,
+            dubLang: spec.isDubFallback ? 'en' : undefined,
             streamKind: 'hls',
           });
         }
@@ -7386,6 +7700,7 @@ async function fetchVidNestDirectHlsStreams(params: {
               label: /^\d+$/.test(qKey) ? `${qKey}p` : String(qKey || '720p'),
               providerTag: spec.providerTag,
               isDubFallback: spec.isDubFallback,
+              dubLang: spec.isDubFallback ? 'en' : undefined,
               streamKind: isMp4 ? 'mp4' : 'hls',
               codecHint: String(qObj?.codecName || ''),
               omitUa: isHakuna,
@@ -7427,6 +7742,7 @@ async function fetchVidNestDirectHlsStreams(params: {
           expectedOrigLang,
           mediaType,
           codecHint: cand.codecHint,
+          expectedMovieMeta,
         });
         if (!vm) return null;
         return {
@@ -7434,13 +7750,21 @@ async function fetchVidNestDirectHlsStreams(params: {
           qualityLabel: vm.qualityLabel,
           latencyMs: vm.latencyMs,
           resolutionScore: vm.resolutionScore,
-          langScore: cand.isDubFallback
+          langScore: cand.isOtherDubFallback
+            ? Math.min(vm.langScore, -50)
+            : cand.isDubFallback
             ? Math.min(vm.langScore, -10)
             : cand.isOrigHint && vm.langScore >= 0
             ? Math.max(vm.langScore, 24)
             : vm.langScore,
+          dubLang: cand.isOtherDubFallback
+            ? cand.dubLang || vm.dubLang
+            : cand.isDubFallback
+            ? 'en'
+            : vm.dubLang,
           isHevcOnly: vm.isHevcOnly,
           isCamRelease: Boolean(cand.isCamRelease),
+          durationMismatchWarning: vm.durationMismatchWarning,
           referer: vm.referer,
           omitUa: vm.omitUa,
           kind: 'mp4' as const,
@@ -7453,7 +7777,8 @@ async function fetchVidNestDirectHlsStreams(params: {
         { label: cand.label, rawUrl: cand.rawUrl },
         effectiveReferer,
         expectedOrigLang,
-        mediaType
+        mediaType,
+        expectedMovieMeta
       );
 
       // Some upstream CDNs require VidNest's Cloudflare Worker proxy with custom headers
@@ -7466,7 +7791,8 @@ async function fetchVidNestDirectHlsStreams(params: {
           { label: cand.label, rawUrl: proxiedUrl },
           effectiveReferer,
           expectedOrigLang,
-          mediaType
+          mediaType,
+          expectedMovieMeta
         );
       }
 
@@ -7478,11 +7804,18 @@ async function fetchVidNestDirectHlsStreams(params: {
         kind: 'hls' as const,
         providerTag: cand.providerTag,
         isCamRelease: Boolean(cand.isCamRelease),
-        langScore: cand.isDubFallback
+        langScore: cand.isOtherDubFallback
+          ? Math.min(v.langScore, -50)
+          : cand.isDubFallback
           ? Math.min(v.langScore, -10)
           : cand.isOrigHint && v.langScore >= 0
           ? Math.max(v.langScore, 24)
           : v.langScore,
+        dubLang: cand.isOtherDubFallback
+          ? cand.dubLang || v.dubLang
+          : cand.isDubFallback
+          ? 'en'
+          : v.dubLang,
       };
     })
   );
@@ -7499,8 +7832,10 @@ async function fetchVidNestDirectHlsStreams(params: {
     latencyMs: item.latencyMs,
     resolutionScore: item.resolutionScore,
     langScore: item.langScore,
+    dubLang: item.dubLang,
     isHevcOnly: item.isHevcOnly,
     isCamRelease: item.isCamRelease,
+    durationMismatchWarning: item.durationMismatchWarning,
   }));
 }
 
@@ -7912,13 +8247,28 @@ async function findArabicLarozaHlsSources(params: {
   return results;
 }
 
+const DUB_LANG_ARABIC_LABEL: Record<string, string> = {
+  en: 'دبلجة إنجليزية',
+  fr: 'دبلجة فرنسية',
+  es: 'دبلجة إسبانية',
+  hi: 'دبلجة هندية',
+  de: 'دبلجة ألمانية',
+  it: 'دبلجة إيطالية',
+  pt: 'دبلجة برتغالية',
+  ru: 'دبلجة روسية',
+  tr: 'دبلجة تركية',
+  pl: 'دبلجة بولندية',
+};
+
 export function mergeVerifiedDirectStreams(
   streams: Array<
     WebSourceLink & {
       resolutionScore?: number;
       langScore?: number;
+      dubLang?: string;
       isHevcOnly?: boolean;
       isCamRelease?: boolean;
+      durationMismatchWarning?: boolean;
     }
   >
 ): WebSourceLink[] {
@@ -7928,8 +8278,10 @@ export function mergeVerifiedDirectStreams(
     WebSourceLink & {
       resolutionScore?: number;
       langScore?: number;
+      dubLang?: string;
       isHevcOnly?: boolean;
       isCamRelease?: boolean;
+      durationMismatchWarning?: boolean;
     }
   > = [];
   const seenUrls = new Set<string>();
@@ -7943,15 +8295,20 @@ export function mergeVerifiedDirectStreams(
 
   const getLangTier = (score?: number): number => {
     const s = score ?? 10;
-    if (s < 0) return 0; // Dub fallback — never outrank original/undetermined audio
+    if (s <= -40) return -1; // Other-language dub fallback — kept last so users still have choices
+    if (s < 0) return 0; // English dub fallback — behind original/undetermined audio
     if (s >= 20) return 2; // Confirmed original language
-    return 1; // Undetermined / clean audio
+    return 1; // Undetermined / multi-audio with original / clean audio
   };
 
   deduped.sort((a, b) => {
-    // Original language beats undetermined, and both ALWAYS beat confirmed dubs regardless of resolution
+    // Original language beats undetermined, which beats English dub, which beats other-language dubs
     const tierDiff = getLangTier(b.langScore) - getLangTier(a.langScore);
     if (tierDiff !== 0) return tierDiff;
+    // Streams matching expected movie runtime rank ahead of borderline-duration mismatches
+    const durA = a.durationMismatchWarning ? 1 : 0;
+    const durB = b.durationMismatchWarning ? 1 : 0;
+    if (durA !== durB) return durA - durB;
     // Clean digital releases always beat CAM/theater recordings within the same language tier
     const camA = a.isCamRelease ? 1 : 0;
     const camB = b.isCamRelease ? 1 : 0;
@@ -7975,10 +8332,26 @@ export function mergeVerifiedDirectStreams(
   return deduped
     .slice(0, 12)
     .map(
-      ({ resolutionScore: _r, langScore, isHevcOnly: _h, isCamRelease, ...item }, idx) => {
+      (
+        {
+          resolutionScore: _r,
+          langScore,
+          dubLang,
+          isHevcOnly: _h,
+          isCamRelease,
+          durationMismatchWarning: _d,
+          ...item
+        },
+        idx
+      ) => {
         const qualPart = item.title.split('·')[1]?.trim() || 'HD';
         const tags: string[] = [];
-        if ((langScore ?? 0) < 0) tags.push('(دبلجة إنجليزية)');
+        if ((langScore ?? 0) <= -40) {
+          const dubLabel = (dubLang && DUB_LANG_ARABIC_LABEL[dubLang]) || 'دبلجة';
+          tags.push(`(${dubLabel})`);
+        } else if ((langScore ?? 0) < 0) {
+          tags.push('(دبلجة إنجليزية)');
+        }
         if (isCamRelease) tags.push('(تصوير سينما)');
         const tagSuffix = tags.length > 0 ? ` ${tags.join(' ')}` : '';
         return {
@@ -8434,6 +8807,11 @@ async function _findWatchSourcesForEpisodeWithMeta(
     return { sources: [], upstreamFailed: false };
   }
 
+  const expectedMovieMeta =
+    mediaType === 'movie'
+      ? await resolveExpectedMovieMeta({ mediaType, imdbId, tmdbId, title }).catch(() => null)
+      : null;
+
   const [vzRes, vnRes, twoEmbedRes] = await Promise.allSettled([
     primaryId
       ? fetchVidZeeDirectHlsStreams({
@@ -8443,6 +8821,7 @@ async function _findWatchSourcesForEpisodeWithMeta(
           episodeNumber,
           subtitleLabel: subtitleLanguage,
           expectedOrigLang,
+          expectedMovieMeta,
         })
       : Promise.resolve([]),
     fetchVidNestDirectHlsStreams({
@@ -8454,6 +8833,7 @@ async function _findWatchSourcesForEpisodeWithMeta(
       episodeNumber,
       subtitleLabel: subtitleLanguage,
       expectedOrigLang,
+      expectedMovieMeta,
     }),
     primaryId
       ? fetch2EmbedDirectHlsStreams({
@@ -8463,6 +8843,7 @@ async function _findWatchSourcesForEpisodeWithMeta(
           episodeNumber,
           subtitleLabel: subtitleLanguage,
           expectedOrigLang,
+          expectedMovieMeta,
         })
       : Promise.resolve([]),
   ]);
@@ -8481,7 +8862,8 @@ async function _findWatchSourcesForEpisodeWithMeta(
     ...twoEmbedPrimary,
   ]);
 
-  if (directStreams.length === 0 && tmdbId && imdbId && tmdbId !== imdbId) {
+  // Also query IMDb-keyed sources whenever primary TMDB lookup yielded fewer than 4 sources, and MERGE instead of replacing!
+  if (directStreams.length < 4 && tmdbId && imdbId && tmdbId !== imdbId) {
     const [vzImdbRes, twoEmbedImdbRes] = await Promise.allSettled([
       fetchVidZeeDirectHlsStreams({
         id: imdbId,
@@ -8490,6 +8872,7 @@ async function _findWatchSourcesForEpisodeWithMeta(
         episodeNumber,
         subtitleLabel: subtitleLanguage,
         expectedOrigLang,
+        expectedMovieMeta,
       }),
       fetch2EmbedDirectHlsStreams({
         id: imdbId,
@@ -8498,11 +8881,18 @@ async function _findWatchSourcesForEpisodeWithMeta(
         episodeNumber,
         subtitleLabel: subtitleLanguage,
         expectedOrigLang,
+        expectedMovieMeta,
       }),
     ]);
     const vzImdb = vzImdbRes.status === 'fulfilled' ? vzImdbRes.value : [];
     const twoEmbedImdb = twoEmbedImdbRes.status === 'fulfilled' ? twoEmbedImdbRes.value : [];
-    directStreams = mergeVerifiedDirectStreams([...vzImdb, ...twoEmbedImdb]);
+    directStreams = mergeVerifiedDirectStreams([
+      ...vnPrimary,
+      ...vzPrimary,
+      ...twoEmbedPrimary,
+      ...vzImdb,
+      ...twoEmbedImdb,
+    ]);
   }
 
   if (directStreams.length === 0 && hasArabicTitle && title.trim()) {

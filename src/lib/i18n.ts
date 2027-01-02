@@ -299,6 +299,16 @@ export function translateSubtitleMetaToken(
     const replaceSourceTags = (text: string) =>
       text
         .replace(/\(دبلجة إنجليزية\)/g, '(English Dub)')
+        .replace(/\(دبلجة فرنسية\)/g, '(French Dub)')
+        .replace(/\(دبلجة إسبانية\)/g, '(Spanish Dub)')
+        .replace(/\(دبلجة هندية\)/g, '(Hindi Dub)')
+        .replace(/\(دبلجة ألمانية\)/g, '(German Dub)')
+        .replace(/\(دبلجة إيطالية\)/g, '(Italian Dub)')
+        .replace(/\(دبلجة برتغالية\)/g, '(Portuguese Dub)')
+        .replace(/\(دبلجة روسية\)/g, '(Russian Dub)')
+        .replace(/\(دبلجة تركية\)/g, '(Turkish Dub)')
+        .replace(/\(دبلجة بولندية\)/g, '(Polish Dub)')
+        .replace(/\(دبلجة\)/g, '(Dub)')
         .replace(/\(تصوير سينما\)/g, '(CAM)');
     const bestSrc = val.match(/^المصدر الأفضل\s*·\s*(.+)$/);
     if (bestSrc) {
